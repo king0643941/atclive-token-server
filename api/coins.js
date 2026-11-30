@@ -77,19 +77,161 @@ function cleanName(value) {
   return (s || 'Guest').slice(0, 30);
 }
 
+// ---------- agency + hosting ----------
+//
+// agencies/<code>          = { owner: uid, name, ts }     code = 20001, 20002 ...
+// agencyOf/<uid>           = code                          (the agency this user runs)
+// hosts/<uid>              = { agency: code | 'owner', ts }  (approved hosts)
+// agency_hosts/<code>/<uid> = true
+// host_requests/<code>/<uid> = { name, shortId, ts }
+// host_pending/<uid>       = code                          (request waiting)
+
+// month key in Bangladesh time (UTC+6), same as the app: "2026-11"
+function monthKey() {
+  return new Date(Date.now() + 6 * 3600 * 1000).toISOString().slice(0, 7);
+}
+
+function isAdmin(body) {
+  const key = process.env.ADMIN_KEY;
+  return !!key && typeof body.adminKey === 'string' && body.adminKey === key;
+}
+
+async function uidFromShortId(shortId) {
+  const id = String(shortId || '').trim();
+  if (!/^\d{3,12}$/.test(id)) return null;
+  return (await db.ref('shortIds/' + id).once('value')).val() || null;
+}
+
+async function userName(uid) {
+  const v = (await db.ref('users/' + uid + '/name').once('value')).val();
+  return typeof v === 'string' && v.trim() ? v.trim().slice(0, 30) : 'ATCLIVE User';
+}
+
+async function hostingStatus(uid) {
+  const [host, agencyCode, pending] = await Promise.all([
+    db.ref('hosts/' + uid).once('value'),
+    db.ref('agencyOf/' + uid).once('value'),
+    db.ref('host_pending/' + uid).once('value'),
+  ]);
+  const h = host.val();
+  return {
+    isHost: !!h,
+    hostAgency: h && h.agency ? String(h.agency) : '',
+    agencyCode: agencyCode.val() ? String(agencyCode.val()) : '',
+    pendingAgency: pending.val() ? String(pending.val()) : '',
+  };
+}
+
+async function makeHost(hostUid, code) {
+  await db.ref('hosts/' + hostUid).set({
+    agency: code,
+    ts: admin.database.ServerValue.TIMESTAMP,
+  });
+  if (code !== 'owner') {
+    await db.ref('agency_hosts/' + code + '/' + hostUid).set(true);
+  }
+}
+
+async function removeHost(hostUid) {
+  const h = (await db.ref('hosts/' + hostUid).once('value')).val();
+  if (h && h.agency && h.agency !== 'owner') {
+    await db.ref('agency_hosts/' + h.agency + '/' + hostUid).remove();
+  }
+  await db.ref('hosts/' + hostUid).remove();
+}
+
+async function myAgencyCode(uid) {
+  const code = (await db.ref('agencyOf/' + uid).once('value')).val();
+  return code ? String(code) : null;
+}
+
 module.exports = async (req, res) => {
   if (req.method !== 'POST') {
     return res.status(405).json({ error: 'POST only' });
   }
   const body = req.body || {};
-  const uid = await getUid(body.idToken);
-  if (!uid) return res.status(401).json({ error: 'login required' });
 
   try {
+    // ----- admin (owner password) actions: no app login needed -----
+    if (typeof body.action === 'string' && body.action.startsWith('admin_')) {
+      if (!isAdmin(body)) return res.status(403).json({ error: 'wrong password' });
+
+      if (body.action === 'admin_make_agency') {
+        const ownerUid = await uidFromShortId(body.shortId);
+        if (!ownerUid) return res.status(404).json({ error: 'user not found' });
+        const existing = await myAgencyCode(ownerUid);
+        if (existing) return res.status(200).json({ ok: true, agencyCode: existing, already: true });
+        const counter = await db
+          .ref('counters/agency')
+          .transaction((c) => (c || 20000) + 1);
+        const code = String(counter.snapshot.val());
+        const name = (typeof body.name === 'string' && body.name.trim())
+          ? body.name.trim().slice(0, 30)
+          : (await userName(ownerUid)) + ' Agency';
+        await db.ref('agencies/' + code).set({
+          owner: ownerUid,
+          name,
+          ts: admin.database.ServerValue.TIMESTAMP,
+        });
+        await db.ref('agencyOf/' + ownerUid).set(code);
+        return res.status(200).json({ ok: true, agencyCode: code, name });
+      }
+
+      if (body.action === 'admin_remove_agency') {
+        const code = String(body.agencyCode || '').trim();
+        const agency = (await db.ref('agencies/' + code).once('value')).val();
+        if (!agency) return res.status(404).json({ error: 'agency not found' });
+        const hosts = (await db.ref('agency_hosts/' + code).once('value')).val() || {};
+        for (const hostUid of Object.keys(hosts)) {
+          await db.ref('hosts/' + hostUid).remove();
+        }
+        const requests = (await db.ref('host_requests/' + code).once('value')).val() || {};
+        for (const reqUid of Object.keys(requests)) {
+          await db.ref('host_pending/' + reqUid).remove();
+        }
+        await db.ref('agency_hosts/' + code).remove();
+        await db.ref('host_requests/' + code).remove();
+        await db.ref('agencyOf/' + agency.owner).remove();
+        await db.ref('agencies/' + code).remove();
+        return res.status(200).json({ ok: true });
+      }
+
+      // owner can make anyone a host directly (or remove), without an agency
+      if (body.action === 'admin_set_host') {
+        const hostUid = await uidFromShortId(body.shortId);
+        if (!hostUid) return res.status(404).json({ error: 'user not found' });
+        if (body.on === false || body.on === 'false') {
+          await removeHost(hostUid);
+        } else {
+          await makeHost(hostUid, 'owner');
+          await db.ref('host_pending/' + hostUid).remove();
+        }
+        return res.status(200).json({ ok: true });
+      }
+
+      if (body.action === 'admin_list_agencies') {
+        const all = (await db.ref('agencies').once('value')).val() || {};
+        const list = [];
+        for (const code of Object.keys(all)) {
+          const count = (await db.ref('agency_hosts/' + code).once('value')).numChildren();
+          const ownerShort = (await db.ref('wallets/' + all[code].owner + '/shortId').once('value')).val();
+          list.push({ agencyCode: code, name: all[code].name, ownerId: ownerShort || '', hosts: count });
+        }
+        return res.status(200).json({ ok: true, agencies: list });
+      }
+
+      return res.status(400).json({ error: 'unknown admin action' });
+    }
+
+    // ----- app actions: need a logged-in user -----
+    const uid = await getUid(body.idToken);
+    if (!uid) return res.status(401).json({ error: 'login required' });
+
     if (body.action === 'register') {
       const wallet = await ensureWallet(uid);
       const reseller = (await db.ref('resellers/' + uid).once('value')).val() === true;
-      return res.status(200).json({ ok: true, ...wallet, reseller });
+      const hosting = await hostingStatus(uid);
+      return res.status(200).json({ ok: true, ...wallet, reseller, ...hosting });
     }
 
     if (body.action === 'gift') {
@@ -152,6 +294,111 @@ module.exports = async (req, res) => {
       });
       const coins = (await db.ref('wallets/' + uid + '/coins').once('value')).val() || 0;
       return res.status(200).json({ ok: true, coins });
+    }
+
+    // host: apply to an agency with its agency ID
+    if (body.action === 'host_apply') {
+      const code = String(body.agencyCode || '').trim();
+      if (!/^\d{3,12}$/.test(code)) return res.status(400).json({ error: 'bad agency id' });
+      const agency = (await db.ref('agencies/' + code).once('value')).val();
+      if (!agency) return res.status(404).json({ error: 'agency not found' });
+      if ((await db.ref('hosts/' + uid).once('value')).exists()) {
+        return res.status(409).json({ error: 'already a host' });
+      }
+      const wallet = await ensureWallet(uid);
+      const oldCode = (await db.ref('host_pending/' + uid).once('value')).val();
+      if (oldCode && String(oldCode) !== code) {
+        await db.ref('host_requests/' + oldCode + '/' + uid).remove();
+      }
+      await db.ref('host_requests/' + code + '/' + uid).set({
+        name: cleanName(body.name),
+        shortId: wallet.shortId,
+        ts: admin.database.ServerValue.TIMESTAMP,
+      });
+      await db.ref('host_pending/' + uid).set(code);
+      return res.status(200).json({ ok: true, pendingAgency: code, agencyName: agency.name });
+    }
+
+    // host: cancel my waiting request
+    if (body.action === 'host_cancel') {
+      const code = (await db.ref('host_pending/' + uid).once('value')).val();
+      if (code) await db.ref('host_requests/' + code + '/' + uid).remove();
+      await db.ref('host_pending/' + uid).remove();
+      return res.status(200).json({ ok: true });
+    }
+
+    // agency: my agency page (requests + hosts with this month's income)
+    if (body.action === 'agency_info') {
+      const code = await myAgencyCode(uid);
+      if (!code) return res.status(403).json({ error: 'not an agency' });
+      const agency = (await db.ref('agencies/' + code).once('value')).val() || {};
+      const month = monthKey();
+
+      const reqs = (await db.ref('host_requests/' + code).once('value')).val() || {};
+      const requests = Object.keys(reqs).map((k) => ({
+        uid: k,
+        name: reqs[k].name || 'Guest',
+        shortId: reqs[k].shortId || '',
+        ts: reqs[k].ts || 0,
+      })).sort((a, b) => a.ts - b.ts);
+
+      const hostIds = Object.keys((await db.ref('agency_hosts/' + code).once('value')).val() || {});
+      const hosts = await Promise.all(hostIds.map(async (h) => {
+        const [score, liveSnap, shortSnap, name] = await Promise.all([
+          db.ref('host_score/' + h).once('value'),
+          db.ref('live_hosts/' + h).once('value'),
+          db.ref('wallets/' + h + '/shortId').once('value'),
+          userName(h),
+        ]);
+        const s = score.val() || {};
+        return {
+          uid: h,
+          name,
+          shortId: shortSnap.val() || '',
+          live: liveSnap.exists(),
+          monthIncome: s.month === month && typeof s.monthScore === 'number' ? s.monthScore : 0,
+        };
+      }));
+      hosts.sort((a, b) => b.monthIncome - a.monthIncome);
+      const total = hosts.reduce((sum, h) => sum + h.monthIncome, 0);
+
+      return res.status(200).json({
+        ok: true,
+        agencyCode: code,
+        name: agency.name || 'Agency',
+        requests,
+        hosts,
+        monthTotal: total,
+      });
+    }
+
+    // agency: accept or reject a host request
+    if (body.action === 'agency_decide') {
+      const code = await myAgencyCode(uid);
+      if (!code) return res.status(403).json({ error: 'not an agency' });
+      const hostUid = typeof body.hostUid === 'string' ? body.hostUid : '';
+      const reqSnap = await db.ref('host_requests/' + code + '/' + hostUid).once('value');
+      if (!hostUid || !reqSnap.exists()) return res.status(404).json({ error: 'request not found' });
+
+      await db.ref('host_requests/' + code + '/' + hostUid).remove();
+      await db.ref('host_pending/' + hostUid).remove();
+      const accept = body.accept === true || body.accept === 'true';
+      if (accept) {
+        await removeHost(hostUid);
+        await makeHost(hostUid, code);
+      }
+      return res.status(200).json({ ok: true, accepted: accept });
+    }
+
+    // agency: remove one of my hosts
+    if (body.action === 'agency_remove') {
+      const code = await myAgencyCode(uid);
+      if (!code) return res.status(403).json({ error: 'not an agency' });
+      const hostUid = typeof body.hostUid === 'string' ? body.hostUid : '';
+      const inAgency = await db.ref('agency_hosts/' + code + '/' + hostUid).once('value');
+      if (!hostUid || !inAgency.exists()) return res.status(404).json({ error: 'host not found' });
+      await removeHost(hostUid);
+      return res.status(200).json({ ok: true });
     }
 
     return res.status(400).json({ error: 'unknown action' });
