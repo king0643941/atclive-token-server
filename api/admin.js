@@ -1,0 +1,1767 @@
+const admin = require('firebase-admin');
+
+if (!admin.apps.length) {
+  admin.initializeApp({
+    credential: admin.credential.cert(
+      JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT)
+    ),
+    databaseURL:
+      process.env.FIREBASE_DB_URL ||
+      'https://atclive-a97a3-default-rtdb.asia-southeast1.firebasedatabase.app',
+  });
+}
+const db = admin.database();
+const crypto = require('crypto');
+
+// ---------------- server helpers ----------------
+
+function isAdmin(key) {
+  const k = process.env.ADMIN_KEY;
+  return !!k && typeof key === 'string' && key === k;
+}
+
+async function val(path) {
+  return (await db.ref(path).once('value')).val();
+}
+
+function num(x) {
+  return typeof x === 'number' && isFinite(x) ? x : 0;
+}
+
+async function uidFromShortId(shortId) {
+  const id = String(shortId || '').trim();
+  if (!/^\d{3,12}$/.test(id)) return null;
+  return (await val('shortIds/' + id)) || null;
+}
+
+async function loadAll() {
+  const [wallets, users, hosts, agencies, agencyHosts, resellers, live, requests,
+    bans, deviceBans, userDevices, meta, rewardBlock] =
+    await Promise.all([
+      val('wallets'), val('users'), val('hosts'), val('agencies'),
+      val('agency_hosts'), val('resellers'), val('live_hosts'), val('host_requests'),
+      val('bans'), val('device_bans'), val('user_devices'), val('user_meta'), val('reward_block'),
+    ]);
+  return {
+    wallets: wallets || {}, users: users || {}, hosts: hosts || {},
+    agencies: agencies || {}, agencyHosts: agencyHosts || {},
+    resellers: resellers || {}, live: live || {}, requests: requests || {},
+    bans: bans || {}, deviceBans: deviceBans || {}, userDevices: userDevices || {}, meta: meta || {},
+    rewardBlock: rewardBlock || {},
+  };
+}
+
+function shortOf(all, uid) {
+  return String((all.wallets[uid] || {}).shortId || (all.users[uid] || {}).shortId || '');
+}
+
+function nameOf(all, uid) {
+  const n = (all.users[uid] || {}).name;
+  return typeof n === 'string' && n.trim() ? n.trim().slice(0, 30) : 'ATCLIVE User';
+}
+
+function agencyOwned(all, uid) {
+  for (const code of Object.keys(all.agencies)) {
+    if (all.agencies[code] && all.agencies[code].owner === uid) return code;
+  }
+  return '';
+}
+
+function person(all, uid) {
+  const w = all.wallets[uid] || {};
+  const h = all.hosts[uid];
+  return {
+    uid,
+    shortId: shortOf(all, uid),
+    name: nameOf(all, uid),
+    coins: num(w.coins),
+    earned: num(w.earned),
+    spent: num(w.spent),
+    host: !!h,
+    hostAgency: h && h.agency ? String(h.agency) : '',
+    hostType: h ? (h.type || 'both') : '',
+    agency: agencyOwned(all, uid),
+    agencyName: (all.agencies[agencyOwned(all, uid)] || {}).name || '',
+    hostAgencyName: h && h.agency && h.agency !== 'owner' ? ((all.agencies[h.agency] || {}).name || '') : '',
+    reseller: all.resellers[uid] === true,
+    live: !!all.live[uid],
+    idBan: (all.bans[uid] || {}).id === true,
+    liveBan: (all.bans[uid] || {}).live === true,
+    devices: Object.keys(all.userDevices[uid] || {}).length,
+    deviceBan: Object.keys(all.userDevices[uid] || {}).some((d) => all.deviceBans[d] === true),
+    firstSeen: (all.meta[uid] || {}).firstSeen || 0,
+    lastSeen: (all.meta[uid] || {}).lastSeen || 0,
+    rewardBlocked: all.rewardBlock[uid] === true,
+  };
+}
+
+async function makeHost(hostUid, code, type) {
+  await db.ref('hosts/' + hostUid).set({
+    agency: code,
+    type: type || 'both',
+    ts: admin.database.ServerValue.TIMESTAMP,
+  });
+  if (code !== 'owner') await db.ref('agency_hosts/' + code + '/' + hostUid).set(true);
+}
+
+async function removeHost(hostUid) {
+  const h = await val('hosts/' + hostUid);
+  if (h && h.agency && h.agency !== 'owner') {
+    await db.ref('agency_hosts/' + h.agency + '/' + hostUid).remove();
+  }
+  await db.ref('hosts/' + hostUid).remove();
+}
+
+async function changeCoins(uid, amount) {
+  let ok = false;
+  const tx = await db.ref('wallets/' + uid + '/coins').transaction((cur) => {
+    const c = typeof cur === 'number' ? cur : 0;
+    if (c + amount < 0) { ok = false; return; }
+    ok = true;
+    return c + amount;
+  });
+  return tx.committed && ok;
+}
+
+// month key in Bangladesh time (UTC+6): "2026-11"
+function monthKey() {
+  return new Date(Date.now() + 6 * 3600 * 1000).toISOString().slice(0, 7);
+}
+
+function cleanPlans(list) {
+  if (!Array.isArray(list)) return [];
+  return list.slice(0, 50).map((p) => ({
+    target: Math.max(0, parseInt(p && p.target, 10) || 0),
+    salary: Math.max(0, parseInt(p && p.salary, 10) || 0),
+  })).filter((p) => p.target > 0).sort((x, y) => x.target - y.target);
+}
+
+// ---------------- team logins (agency, reseller, sub admin) ----------------
+//
+// staff/<emailKey> = { role: 'agency'|'reseller'|'subadmin', uid, name, email, phone,
+//                      username, agencyCode, perms: {..}, salt, hash, ts }
+
+const PERMS = ['users', 'agencies', 'traders', 'coins', 'tx', 'rewards', 'store', 'salary'];
+const PERM_OF = {
+  users: 'users', live: 'users', hosts: 'users', balance: 'users', set_ban: 'users',
+  set_device_ban: 'users', devices: 'users', set_host: 'users',
+  agencies: 'agencies', agency_hosts: 'agencies', make_agency: 'agencies', remove_agency: 'agencies',
+  create_agency_full: 'agencies',
+  traders: 'traders', set_reseller: 'traders', create_reseller_full: 'traders',
+  add_coins: 'coins', tx: 'tx',
+  rewards: 'rewards', save_reward: 'rewards', set_reward_block: 'rewards',
+  store_items: 'store', store_save: 'store', store_delete: 'store', store_give: 'store',
+  store_take: 'store', user_items: 'store',
+  salary_plans: 'salary', salary_save: 'salary', salary_summary: 'salary', salary_pay: 'salary',
+};
+const ROLE_ACTIONS = {
+  subadmin: ['login', 'lookup', 'dashboard'],
+  agency: ['login', 'lookup', 'agency_me', 'agency_decide'],
+  reseller: ['login', 'lookup', 'reseller_me', 'reseller_send'],
+};
+
+function emailKey(email) {
+  const e = String(email || '').trim().toLowerCase();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e) || e.length > 80) return '';
+  return e.replace(/\./g, ',');
+}
+
+function hashPass(password, salt) {
+  return crypto.pbkdf2Sync(String(password), salt, 20000, 32, 'sha256').toString('hex');
+}
+
+function cleanText(v, max) {
+  return typeof v === 'string' ? v.trim().slice(0, max || 40) : '';
+}
+
+function cleanPerms(p) {
+  const out = {};
+  PERMS.forEach((k) => { if (p && (p[k] === true || p[k] === 'true')) out[k] = true; });
+  return out;
+}
+
+async function whoIs(body) {
+  if (isAdmin(body.adminKey)) return { role: 'master', name: 'Owner', perms: cleanPerms(Object.fromEntries(PERMS.map((k) => [k, true]))) };
+  const key = emailKey(body.email);
+  if (!key || typeof body.password !== 'string' || !body.password) return null;
+  const st = await val('staff/' + key);
+  if (!st || !st.salt || !st.hash) return null;
+  const h = hashPass(body.password, st.salt);
+  if (h.length !== st.hash.length || !crypto.timingSafeEqual(Buffer.from(h), Buffer.from(st.hash))) return null;
+  return { role: st.role, key, uid: st.uid, name: st.name || '', perms: cleanPerms(st.perms), agencyCode: st.agencyCode || '' };
+}
+
+function allowed(who, action) {
+  if (who.role === 'master') return true;
+  if ((ROLE_ACTIONS[who.role] || []).indexOf(action) >= 0) return true;
+  if (who.role === 'subadmin') { const need = PERM_OF[action]; return !!(need && who.perms[need]); }
+  return false;
+}
+
+async function saveStaff(role, b, extra) {
+  const key = emailKey(b.email);
+  if (!key) return { error: 'Enter a valid Gmail' };
+  if (typeof b.password !== 'string' || b.password.length < 6) return { error: 'Password must be at least 6 characters' };
+  const existing = await val('staff/' + key);
+  if (existing) return { error: 'This Gmail is already used' };
+  const salt = crypto.randomBytes(16).toString('hex');
+  await db.ref('staff/' + key).set(Object.assign({
+    role, name: cleanText(b.name, 40), email: String(b.email).trim().toLowerCase(),
+    phone: cleanText(b.phone, 20), username: cleanText(b.username, 30),
+    salt, hash: hashPass(b.password, salt), ts: admin.database.ServerValue.TIMESTAMP,
+  }, extra));
+  return { ok: true };
+}
+
+async function createAgency(ownerUid, name) {
+  const existing = await val('agencyOf/' + ownerUid);
+  if (existing) return { code: String(existing), already: true };
+  const counter = await db.ref('counters/agency').transaction((c) => (c || 20000) + 1);
+  const code = String(counter.snapshot.val());
+  await db.ref('agencies/' + code).set({
+    owner: ownerUid, name: name || 'New Agency', ts: admin.database.ServerValue.TIMESTAMP,
+  });
+  await db.ref('agencyOf/' + ownerUid).set(code);
+  return { code, already: false };
+}
+
+// gifts, live minutes and live days of a host this month
+function monthStats(all, uid, month, giftsMonth, statsMonth, scores) {
+  let g = num((giftsMonth || {})[uid]);
+  const sc = (scores || {})[uid];
+  if (sc && sc.month === month) g = Math.max(g, num(sc.monthScore));
+  const st = (statsMonth || {})[uid] || {};
+  return { gifts: g, minutes: num(st.minutes), days: Object.keys(st.days || {}).length };
+}
+
+// ---------------- API actions ----------------
+
+async function handle(body, who) {
+  const a = body.action;
+
+  if (a === 'login') {
+    return { ok: true, role: who.role, name: who.name, perms: who.perms, agencyCode: who.agencyCode || '' };
+  }
+
+  if (a === 'lookup') {
+    const uid = await uidFromShortId(body.shortId);
+    if (!uid) return { ok: true, found: false };
+    const all = { wallets: {}, users: {} };
+    all.users[uid] = (await val('users/' + uid)) || {};
+    all.wallets[uid] = { shortId: body.shortId };
+    return { ok: true, found: true, name: nameOf(all, uid) };
+  }
+
+  // ----- team logins -----
+  if (a === 'staff_list') {
+    if (who.role !== 'master') return { status: 403, error: 'Owner only' };
+    const st = (await val('staff')) || {};
+    const list = Object.keys(st).map((k) => ({
+      key: k, role: st[k].role, name: st[k].name || '', email: st[k].email || '', phone: st[k].phone || '',
+      username: st[k].username || '', agencyCode: st[k].agencyCode || '', perms: cleanPerms(st[k].perms),
+      shortId: st[k].shortId || '',
+    })).sort((x, y) => x.role.localeCompare(y.role));
+    return { ok: true, staff: list };
+  }
+
+  if (a === 'create_subadmin') {
+    if (who.role !== 'master') return { status: 403, error: 'Owner only' };
+    const uid = await uidFromShortId(body.shortId);
+    if (!uid) return { status: 404, error: 'User not found' };
+    const r = await saveStaff('subadmin', body, { uid, shortId: String(body.shortId).trim(), perms: cleanPerms(body.perms) });
+    return r.error ? { status: 400, error: r.error } : r;
+  }
+
+  if (a === 'create_agency_full') {
+    const uid = await uidFromShortId(body.shortId);
+    if (!uid) return { status: 404, error: 'User not found' };
+    const name = cleanText(body.agencyName, 30);
+    if (!name) return { status: 400, error: 'Enter the agency name' };
+    if (!emailKey(body.email)) return { status: 400, error: 'Enter a valid Gmail' };
+    if ((await val('staff/' + emailKey(body.email)))) return { status: 400, error: 'This Gmail is already used' };
+    const ag = await createAgency(uid, name);
+    const r = await saveStaff('agency', Object.assign({}, body, { name }), {
+      uid, shortId: String(body.shortId).trim(), agencyCode: ag.code,
+    });
+    if (r.error) return { status: 400, error: r.error };
+    return { ok: true, agencyCode: ag.code, already: ag.already };
+  }
+
+  if (a === 'create_reseller_full') {
+    const uid = await uidFromShortId(body.shortId);
+    if (!uid) return { status: 404, error: 'User not found' };
+    if (!cleanText(body.name, 40)) return { status: 400, error: 'Enter the reseller name' };
+    const r = await saveStaff('reseller', body, { uid, shortId: String(body.shortId).trim() });
+    if (r.error) return { status: 400, error: r.error };
+    await db.ref('resellers/' + uid).set(true);
+    return { ok: true };
+  }
+
+  if (a === 'staff_update') {
+    if (who.role !== 'master') return { status: 403, error: 'Owner only' };
+    const key = String(body.key || '');
+    const st = /^[^.#$\[\]/]{3,90}$/.test(key) ? await val('staff/' + key) : null;
+    if (!st) return { status: 404, error: 'Login not found' };
+    const upd = {};
+    if (body.perms) upd.perms = cleanPerms(body.perms);
+    if (typeof body.password === 'string' && body.password) {
+      if (body.password.length < 6) return { status: 400, error: 'Password must be at least 6 characters' };
+      upd.salt = crypto.randomBytes(16).toString('hex');
+      upd.hash = hashPass(body.password, upd.salt);
+    }
+    await db.ref('staff/' + key).update(upd);
+    return { ok: true };
+  }
+
+  if (a === 'staff_remove') {
+    if (who.role !== 'master') return { status: 403, error: 'Owner only' };
+    const key = String(body.key || '');
+    if (!/^[^.#$\[\]/]{3,90}$/.test(key)) return { status: 400, error: 'Bad login' };
+    await db.ref('staff/' + key).remove();
+    return { ok: true };
+  }
+
+  // ----- agency dashboard -----
+  if (a === 'agency_me') {
+    const code = who.role === 'master' ? String(body.agencyCode || '') : who.agencyCode;
+    const ag = code ? await val('agencies/' + code) : null;
+    if (!ag) return { status: 404, error: 'Agency not found' };
+    const month = monthKey();
+    const [all, giftsM, statsM, scores, plansRaw, reqs] = await Promise.all([
+      loadAll(), val('salary_gifts/' + month), val('live_stats/' + month), val('host_score'),
+      val('salary/plans'), val('host_requests/' + code),
+    ]);
+    const plans = cleanPlans(plansRaw || []);
+    const hosts = Object.keys(all.agencyHosts[code] || {}).map((u) => {
+      const m = monthStats(all, u, month, giftsM, statsM, scores);
+      let next = null, reached = null;
+      plans.forEach((p) => { if (m.gifts >= p.target) reached = p; else if (!next) next = p; });
+      return {
+        shortId: shortOf(all, u), name: nameOf(all, u), live: !!all.live[u],
+        gifts: m.gifts, minutes: m.minutes, days: m.days,
+        target: next ? next.target : (reached ? reached.target : 0),
+        salary: reached ? reached.salary : 0,
+      };
+    }).sort((x, y) => y.gifts - x.gifts);
+    const requests = Object.keys(reqs || {}).map((u) => ({
+      uid: u, name: (reqs[u] || {}).name || 'Guest', shortId: (reqs[u] || {}).shortId || '', type: (reqs[u] || {}).type || 'video',
+    }));
+    return {
+      ok: true, agencyCode: code, name: ag.name || 'Agency', month, hosts, requests,
+      total: hosts.reduce((t, h) => t + h.gifts, 0),
+    };
+  }
+
+  if (a === 'agency_decide') {
+    const code = who.agencyCode;
+    if (!code) return { status: 403, error: 'Not an agency' };
+    const hostUid = typeof body.hostUid === 'string' ? body.hostUid : '';
+    const req = hostUid ? await val('host_requests/' + code + '/' + hostUid) : null;
+    if (!req) return { status: 404, error: 'Request not found' };
+    await db.ref('host_requests/' + code + '/' + hostUid).remove();
+    await db.ref('host_pending/' + hostUid).remove();
+    if (body.accept === true) {
+      await removeHost(hostUid);
+      await makeHost(hostUid, code, req.type === 'audio' ? 'audio' : req.type === 'both' ? 'both' : 'video');
+    }
+    return { ok: true };
+  }
+
+  // ----- reseller dashboard -----
+  if (a === 'reseller_me') {
+    const uid = who.uid;
+    if (!uid) return { status: 403, error: 'Not a reseller' };
+    const all = await loadAll();
+    const raw = (await db.ref('txlog').limitToLast(1000).once('value')).val() || {};
+    const tx = Object.keys(raw).map((k) => raw[k] || {})
+      .filter((t) => t.from === uid || (t.to === uid && (t.type === 'admin_add' || t.type === 'transfer' || t.type === 'admin_remove')))
+      .reverse().slice(0, 100).map((t) => ({
+        out: t.from === uid,
+        type: t.type || '',
+        other: t.from === uid ? shortOf(all, t.to) : (t.from ? shortOf(all, t.from) : 'Owner'),
+        otherName: t.from === uid ? nameOf(all, t.to) : (t.from ? nameOf(all, t.from) : 'Owner'),
+        amount: num(t.amount), ts: t.ts || 0,
+      }));
+    return { ok: true, me: person(all, uid), isReseller: all.resellers[uid] === true, tx };
+  }
+
+  if (a === 'reseller_send') {
+    const uid = who.uid;
+    if (!uid || (await val('resellers/' + uid)) !== true) return { status: 403, error: 'Not a reseller' };
+    const toUid = await uidFromShortId(body.shortId);
+    if (!toUid) return { status: 404, error: 'User not found' };
+    if (toUid === uid) return { status: 400, error: 'You cannot send to yourself' };
+    const amount = parseInt(body.amount, 10);
+    if (!(amount >= 1 && amount <= 100000000)) return { status: 400, error: 'Bad amount' };
+    if (!(await changeCoins(uid, -amount))) return { status: 400, error: 'Not enough coins' };
+    await changeCoins(toUid, amount);
+    await db.ref('txlog').push({ type: 'transfer', from: uid, to: toUid, amount, ts: admin.database.ServerValue.TIMESTAMP });
+    return { ok: true, coins: num(await val('wallets/' + uid + '/coins')) };
+  }
+
+  if (a === 'dashboard') {
+    const all = await loadAll();
+    const uids = Object.keys(Object.assign({}, all.users, all.wallets));
+    let coins = 0, earned = 0, pending = 0;
+    for (const u of uids) {
+      coins += num((all.wallets[u] || {}).coins);
+      earned += num((all.wallets[u] || {}).earned);
+    }
+    for (const c of Object.keys(all.requests)) pending += Object.keys(all.requests[c] || {}).length;
+    const people = uids.map((u) => person(all, u));
+    const topContributors = people.filter((p) => p.spent > 0)
+      .sort((x, y) => y.spent - x.spent).slice(0, 10);
+    const topHosts = people.filter((p) => p.host)
+      .sort((x, y) => y.earned - x.earned).slice(0, 10);
+    return {
+      ok: true,
+      stats: {
+        users: uids.length,
+        live: Object.keys(all.live).length,
+        hosts: Object.keys(all.hosts).length,
+        agencies: Object.keys(all.agencies).length,
+        traders: Object.keys(all.resellers).filter((k) => all.resellers[k] === true).length,
+        coins, earned, pending,
+      },
+      topContributors, topHosts,
+    };
+  }
+
+  if (a === 'users') {
+    const all = await loadAll();
+    const uids = Object.keys(Object.assign({}, all.users, all.wallets));
+    const list = uids.map((u) => person(all, u))
+      .sort((x, y) => Number(y.shortId || 0) - Number(x.shortId || 0));
+    return { ok: true, users: list };
+  }
+
+  if (a === 'live') {
+    const all = await loadAll();
+    return { ok: true, users: Object.keys(all.live).map((u) => person(all, u)) };
+  }
+
+  if (a === 'hosts') {
+    const all = await loadAll();
+    const list = Object.keys(all.hosts).map((u) => person(all, u))
+      .sort((x, y) => y.earned - x.earned);
+    return { ok: true, users: list };
+  }
+
+  if (a === 'traders') {
+    const all = await loadAll();
+    const list = Object.keys(all.resellers).filter((u) => all.resellers[u] === true)
+      .map((u) => person(all, u));
+    return { ok: true, users: list };
+  }
+
+  if (a === 'agencies') {
+    const all = await loadAll();
+    const list = Object.keys(all.agencies).map((code) => {
+      const ag = all.agencies[code] || {};
+      const hostIds = Object.keys(all.agencyHosts[code] || {});
+      return {
+        agencyCode: code,
+        name: ag.name || 'Agency',
+        ownerId: shortOf(all, ag.owner),
+        ownerName: nameOf(all, ag.owner),
+        hosts: hostIds.length,
+        requests: Object.keys(all.requests[code] || {}).length,
+        income: hostIds.reduce((s, h) => s + num((all.wallets[h] || {}).earned), 0),
+        ts: ag.ts || 0,
+      };
+    }).sort((x, y) => Number(x.agencyCode) - Number(y.agencyCode));
+    return { ok: true, agencies: list };
+  }
+
+  if (a === 'agency_hosts') {
+    const all = await loadAll();
+    const code = String(body.agencyCode || '');
+    const list = Object.keys(all.agencyHosts[code] || {}).map((u) => person(all, u));
+    return { ok: true, users: list };
+  }
+
+  if (a === 'tx') {
+    const all = await loadAll();
+    const raw = (await db.ref('txlog').limitToLast(100).once('value')).val() || {};
+    const list = Object.keys(raw).map((k) => {
+      const t = raw[k] || {};
+      return {
+        type: t.type || '',
+        from: t.from ? shortOf(all, t.from) || 'Owner' : 'Owner',
+        to: t.to ? shortOf(all, t.to) : '',
+        amount: num(t.amount),
+        ts: t.ts || 0,
+      };
+    }).reverse();
+    return { ok: true, tx: list };
+  }
+
+  if (a === 'add_coins') {
+    const uid = await uidFromShortId(body.shortId);
+    if (!uid) return { status: 404, error: 'User not found' };
+    const amount = parseInt(body.amount, 10);
+    if (!amount || Math.abs(amount) > 1000000000) return { status: 400, error: 'Bad amount' };
+    if (!(await changeCoins(uid, amount))) return { status: 400, error: 'Not enough coins to remove' };
+    await db.ref('txlog').push({
+      type: amount > 0 ? 'admin_add' : 'admin_remove',
+      to: uid,
+      amount: Math.abs(amount),
+      ts: admin.database.ServerValue.TIMESTAMP,
+    });
+    return { ok: true, coins: num(await val('wallets/' + uid + '/coins')) };
+  }
+
+  if (a === 'balance') {
+    const uid = await uidFromShortId(body.shortId);
+    if (!uid) return { status: 404, error: 'User not found' };
+    const all = await loadAll();
+    return { ok: true, user: person(all, uid) };
+  }
+
+  if (a === 'set_reseller') {
+    const uid = await uidFromShortId(body.shortId);
+    if (!uid) return { status: 404, error: 'User not found' };
+    if (body.on) await db.ref('resellers/' + uid).set(true);
+    else await db.ref('resellers/' + uid).remove();
+    return { ok: true };
+  }
+
+  if (a === 'set_host') {
+    const uid = await uidFromShortId(body.shortId);
+    if (!uid) return { status: 404, error: 'User not found' };
+    if (body.on) {
+      await makeHost(uid, 'owner', 'both');
+      await db.ref('host_pending/' + uid).remove();
+    } else {
+      await removeHost(uid);
+    }
+    return { ok: true };
+  }
+
+  if (a === 'set_ban') {
+    const uid = await uidFromShortId(body.shortId);
+    if (!uid) return { status: 404, error: 'User not found' };
+    const kind = body.kind === 'live' ? 'live' : 'id';
+    if (body.on) await db.ref('bans/' + uid + '/' + kind).set(true);
+    else await db.ref('bans/' + uid + '/' + kind).remove();
+    return { ok: true };
+  }
+
+  if (a === 'set_device_ban') {
+    const uid = await uidFromShortId(body.shortId);
+    if (!uid) return { status: 404, error: 'User not found' };
+    const devs = Object.keys((await val('user_devices/' + uid)) || {});
+    if (!devs.length) return { status: 400, error: 'No device known for this user yet' };
+    for (const d of devs) {
+      if (body.on) await db.ref('device_bans/' + d).set(true);
+      else await db.ref('device_bans/' + d).remove();
+    }
+    return { ok: true, devices: devs.length };
+  }
+
+  if (a === 'devices') {
+    const uid = await uidFromShortId(body.shortId);
+    if (!uid) return { status: 404, error: 'User not found' };
+    const all = await loadAll();
+    const devs = Object.keys(all.userDevices[uid] || {});
+    const list = [];
+    for (const d of devs) {
+      const accounts = Object.keys((await val('device_users/' + d)) || {}).map((u) => person(all, u));
+      list.push({ device: d, banned: all.deviceBans[d] === true, accounts });
+    }
+    return { ok: true, user: person(all, uid), devices: list };
+  }
+
+  if (a === 'rewards') {
+    const all = await loadAll();
+    const cfg = (await val('rewards/config')) || {};
+    const uids = Object.keys(Object.assign({}, all.users, all.wallets));
+    const list = uids.map((u) => person(all, u))
+      .sort((x, y) => Number(y.shortId || 0) - Number(x.shortId || 0));
+    let paid = 0;
+    const raw = (await db.ref('txlog').limitToLast(500).once('value')).val() || {};
+    Object.keys(raw).forEach((k) => {
+      const t = raw[k] || {};
+      if (t.type === 'reward_daily' || t.type === 'reward_live') paid += num(t.amount);
+    });
+    return { ok: true, config: cfg, users: list, paid };
+  }
+
+  if (a === 'save_reward') {
+    const kind = body.kind === 'live' ? 'live' : 'daily';
+    const amount = parseInt(body.amount, 10);
+    if (!(amount >= 0 && amount <= 100000000)) return { status: 400, error: 'Bad amount' };
+    const data = { on: body.on === true, amount };
+    if (kind === 'live') {
+      const minutes = parseInt(body.minutes, 10);
+      if (!(minutes >= 1 && minutes <= 1440)) return { status: 400, error: 'Bad minutes' };
+      data.minutes = minutes;
+    }
+    await db.ref('rewards/config/' + kind).set(data);
+    return { ok: true };
+  }
+
+  if (a === 'set_reward_block') {
+    const uid = await uidFromShortId(body.shortId);
+    if (!uid) return { status: 404, error: 'User not found' };
+    if (body.on) await db.ref('reward_block/' + uid).set(true);
+    else await db.ref('reward_block/' + uid).remove();
+    return { ok: true };
+  }
+
+  if (a === 'salary_plans') {
+    return { ok: true, plans: cleanPlans((await val('salary/plans')) || []) };
+  }
+
+  if (a === 'salary_save') {
+    const plans = cleanPlans(body.plans);
+    await db.ref('salary/plans').set(plans);
+    return { ok: true, plans };
+  }
+
+  if (a === 'salary_summary') {
+    const now = monthKey();
+    const month = /^\d{4}-\d{2}$/.test(String(body.month || '')) ? String(body.month) : now;
+    const [all, plansRaw, giftsAll, paid, scores] = await Promise.all([
+      loadAll(), val('salary/plans'), val('salary_gifts'), val('salary_paid/' + month), val('host_score'),
+    ]);
+    const plans = cleanPlans(plansRaw || []);
+    const gifts = (giftsAll || {})[month] || {};
+    const months = Object.keys(giftsAll || {});
+    if (months.indexOf(now) < 0) months.push(now);
+    months.sort().reverse();
+    const ids = new Set(Object.keys(gifts));
+    if (month === now) Object.keys(all.hosts).forEach((u) => ids.add(u));
+    const rows = [];
+    ids.forEach((u) => {
+      let g = num(gifts[u]);
+      const sc = (scores || {})[u];
+      if (month === now && sc && sc.month === month) g = Math.max(g, num(sc.monthScore));
+      let plan = null;
+      plans.forEach((p) => { if (g >= p.target) plan = p; });
+      const h = all.hosts[u];
+      rows.push({
+        shortId: shortOf(all, u),
+        name: nameOf(all, u),
+        agency: h ? (h.agency === 'owner' ? 'Direct' : String(h.agency || '')) : '',
+        gifts: g,
+        target: plan ? plan.target : 0,
+        salary: plan ? plan.salary : 0,
+        paid: !!(paid || {})[u],
+      });
+    });
+    rows.sort((x, y) => y.gifts - x.gifts);
+    return { ok: true, month, months, plans, rows };
+  }
+
+  if (a === 'salary_pay') {
+    const uid = await uidFromShortId(body.shortId);
+    if (!uid) return { status: 404, error: 'User not found' };
+    const month = String(body.month || '');
+    if (!/^\d{4}-\d{2}$/.test(month)) return { status: 400, error: 'Bad month' };
+    const amount = parseInt(body.amount, 10);
+    if (!(amount > 0 && amount <= 1000000000)) return { status: 400, error: 'Bad amount' };
+    const tx = await db.ref('salary_paid/' + month + '/' + uid).transaction((cur) => {
+      if (cur) return;
+      return { amount, ts: Date.now() };
+    });
+    if (!tx.committed) return { status: 409, error: 'Already paid' };
+    await changeCoins(uid, amount);
+    await db.ref('txlog').push({
+      type: 'salary', to: uid, amount, month,
+      ts: admin.database.ServerValue.TIMESTAMP,
+    });
+    return { ok: true };
+  }
+
+  if (a === 'store_items') {
+    const items = (await val('store_items')) || {};
+    const list = Object.keys(items).map((id) => Object.assign({ id }, items[id]))
+      .sort((x, y) => (x.type || '').localeCompare(y.type || '') || num(x.price) - num(y.price));
+    return { ok: true, items: list };
+  }
+
+  if (a === 'store_save') {
+    const it = body.item || {};
+    const type = ['frame', 'entry', 'vip'].indexOf(it.type) >= 0 ? it.type : 'frame';
+    const name = typeof it.name === 'string' ? it.name.trim().slice(0, 40) : '';
+    const price = parseInt(it.price, 10);
+    const days = parseInt(it.days, 10);
+    const image = typeof it.image === 'string' ? it.image.trim().slice(0, 500) : '';
+    if (!name) return { status: 400, error: 'Enter a name' };
+    if (!(price >= 0 && price <= 1000000000)) return { status: 400, error: 'Bad price' };
+    if (!(days >= 1 && days <= 3650)) return { status: 400, error: 'Bad days' };
+    if (image && !/^https:\/\//.test(image)) return { status: 400, error: 'Picture link must start with https://' };
+    const data = { type, name, price, days, image, active: it.active !== false, ts: admin.database.ServerValue.TIMESTAMP };
+    const id = typeof it.id === 'string' && /^[A-Za-z0-9_-]{1,40}$/.test(it.id) ? it.id : db.ref('store_items').push().key;
+    await db.ref('store_items/' + id).set(data);
+    return { ok: true, id };
+  }
+
+  if (a === 'store_delete') {
+    const id = String(body.id || '');
+    if (!/^[A-Za-z0-9_-]{1,40}$/.test(id)) return { status: 400, error: 'Bad item' };
+    await db.ref('store_items/' + id).remove();
+    return { ok: true };
+  }
+
+  if (a === 'store_give') {
+    const uid = await uidFromShortId(body.shortId);
+    if (!uid) return { status: 404, error: 'User not found' };
+    const id = String(body.itemId || '');
+    const item = /^[A-Za-z0-9_-]{1,40}$/.test(id) ? await val('store_items/' + id) : null;
+    if (!item) return { status: 404, error: 'Item not found' };
+    const days = parseInt(body.days, 10);
+    if (!(days >= 1 && days <= 3650)) return { status: 400, error: 'Bad days' };
+    await db.ref('user_items/' + uid + '/' + id).transaction((cur) => {
+      const base = cur && cur.expires > Date.now() ? cur.expires : Date.now();
+      return { type: item.type || 'frame', expires: base + days * 86400000 };
+    });
+    if (item.type !== 'vip') await db.ref('user_equipped/' + uid + '/' + (item.type || 'frame')).set(id);
+    await db.ref('txlog').push({
+      type: 'store_gift', to: uid, amount: 0, item: item.name || id,
+      ts: admin.database.ServerValue.TIMESTAMP,
+    });
+    return { ok: true };
+  }
+
+  if (a === 'store_take') {
+    const uid = await uidFromShortId(body.shortId);
+    if (!uid) return { status: 404, error: 'User not found' };
+    const id = String(body.itemId || '');
+    if (!/^[A-Za-z0-9_-]{1,40}$/.test(id)) return { status: 400, error: 'Bad item' };
+    await db.ref('user_items/' + uid + '/' + id).remove();
+    const eq = (await val('user_equipped/' + uid)) || {};
+    for (const t of Object.keys(eq)) if (eq[t] === id) await db.ref('user_equipped/' + uid + '/' + t).remove();
+    return { ok: true };
+  }
+
+  if (a === 'user_items') {
+    const uid = await uidFromShortId(body.shortId);
+    if (!uid) return { status: 404, error: 'User not found' };
+    const [own, items, eq] = await Promise.all([val('user_items/' + uid), val('store_items'), val('user_equipped/' + uid)]);
+    const now = Date.now();
+    const list = Object.keys(own || {}).filter((id) => own[id] && own[id].expires > now).map((id) => {
+      const it = (items || {})[id] || {};
+      return { id, name: it.name || 'Removed item', type: it.type || own[id].type, image: it.image || '',
+        expires: own[id].expires, equipped: !!eq && eq[it.type] === id };
+    });
+    return { ok: true, items: list };
+  }
+
+  if (a === 'make_agency') {
+    const ownerUid = await uidFromShortId(body.shortId);
+    if (!ownerUid) return { status: 404, error: 'User not found' };
+    const name = cleanText(body.name, 30) || 'New Agency';
+    const ag = await createAgency(ownerUid, name);
+    return { ok: true, agencyCode: ag.code, name, already: ag.already };
+  }
+
+  if (a === 'remove_agency') {
+    const code = String(body.agencyCode || '').trim();
+    const agency = await val('agencies/' + code);
+    if (!agency) return { status: 404, error: 'Agency not found' };
+    const hosts = (await val('agency_hosts/' + code)) || {};
+    for (const h of Object.keys(hosts)) await db.ref('hosts/' + h).remove();
+    const reqs = (await val('host_requests/' + code)) || {};
+    for (const r of Object.keys(reqs)) await db.ref('host_pending/' + r).remove();
+    await db.ref('agency_hosts/' + code).remove();
+    await db.ref('host_requests/' + code).remove();
+    await db.ref('agencyOf/' + agency.owner).remove();
+    await db.ref('agencies/' + code).remove();
+    const st = (await val('staff')) || {};
+    for (const k of Object.keys(st)) {
+      if (st[k] && st[k].role === 'agency' && st[k].agencyCode === code) await db.ref('staff/' + k).remove();
+    }
+    return { ok: true };
+  }
+
+  return { status: 400, error: 'Unknown action' };
+}
+
+module.exports = async (req, res) => {
+  if (req.method === 'GET') {
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
+    return res.status(200).send(PAGE);
+  }
+  if (req.method !== 'POST') return res.status(405).json({ error: 'GET or POST only' });
+  const body = req.body || {};
+  try {
+    const who = await whoIs(body);
+    if (!who) return res.status(403).json({ error: 'Wrong login' });
+    if (!allowed(who, body.action)) return res.status(403).json({ error: 'Not allowed' });
+    const out = await handle(body, who);
+    const status = out.status || 200;
+    delete out.status;
+    return res.status(status).json(out);
+  } catch (e) {
+    console.error(e);
+    return res.status(500).json({ error: 'Server error' });
+  }
+};
+
+// ---------------- admin page ----------------
+
+const PAGE = `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ATCLIVE Admin</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:-apple-system,Segoe UI,Roboto,Arial,sans-serif;background:#f4f5fb;color:#2b2b3a;font-size:14px}
+button{font:inherit;cursor:pointer;border:none}
+input{font:inherit}
+.top{position:sticky;top:0;z-index:5;background:#f4f5fb;display:flex;align-items:center;gap:12px;padding:14px 16px}
+.burger{background:none;font-size:22px;color:#2b2b3a;padding:2px 6px}
+.title{font-size:17px;font-weight:600}
+.top .right{margin-left:auto;border:1px solid #5b4fcf;color:#5b4fcf;border-radius:8px;padding:5px 10px;font-size:12px;background:#fff}
+.main{padding:0 14px 40px}
+.card{background:#fff;border-radius:16px;padding:16px;margin-bottom:14px;box-shadow:0 2px 10px rgba(40,40,90,.06)}
+.card h2{font-size:16px;font-weight:600;display:flex;align-items:center;gap:6px}
+.sub{font-size:12px;color:#8a8aa0;margin:2px 0 12px}
+.stats{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px}
+.stat{display:flex;align-items:center;gap:10px;border-radius:12px;padding:10px}
+.ico{width:40px;height:40px;border-radius:11px;display:flex;align-items:center;justify-content:center;color:#fff;font-size:19px;flex-shrink:0;box-shadow:0 4px 10px rgba(0,0,0,.15)}
+.stat b{display:block;font-size:19px}
+.stat span{font-size:12px;color:#6b6b80}
+.badge{margin-left:auto;font-size:11px;border-radius:6px;padding:2px 7px;font-weight:500}
+.rank{display:flex;align-items:center;gap:10px;padding:8px;border-radius:12px;margin-bottom:6px;background:#f7f7fb}
+.rank.r1{background:#fff7e0}.rank.r2{background:#f1f2f6}.rank.r3{background:#fbeee6}
+.medal{width:26px;height:26px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:600;color:#fff;background:#c9c9d6;flex-shrink:0}
+.r1 .medal{background:#f5b301}.r2 .medal{background:#9aa0b0}.r3 .medal{background:#c47a45}
+.av{width:36px;height:36px;border-radius:50%;background:linear-gradient(135deg,#8f7cf7,#5b4fcf);color:#fff;display:flex;align-items:center;justify-content:center;font-weight:600;flex-shrink:0}
+.who{flex:1;min-width:0}
+.who div{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.who small{color:#8a8aa0;font-size:12px}
+.amt{font-weight:600;font-size:13px;white-space:nowrap}
+.tag{display:inline-block;font-size:10px;border-radius:4px;padding:1px 5px;margin-left:4px;background:#e3f6f2;color:#0d7a62}
+.tag.p{background:#eeedfe;color:#4a3fb0}.tag.o{background:#fff1dc;color:#9a5b00}.tag.r{background:#fde8e8;color:#c0392b}
+.empty{text-align:center;color:#9a9ab0;padding:24px 0;font-size:13px}
+.side-bg{position:fixed;inset:0;background:rgba(30,30,50,.45);z-index:20;display:none}
+.side{position:fixed;top:0;left:0;bottom:0;width:270px;background:#fff;z-index:21;transform:translateX(-100%);transition:transform .2s;overflow-y:auto;padding:12px}
+.open .side{transform:none}.open .side-bg{display:block}
+.brand{display:flex;align-items:center;gap:10px;font-size:18px;font-weight:700;padding:8px 6px 16px}
+.logo{width:32px;height:32px;border-radius:9px;background:linear-gradient(135deg,#8f7cf7,#5b4fcf);color:#fff;display:flex;align-items:center;justify-content:center;font-size:12px}
+.mi{display:flex;align-items:center;justify-content:space-between;width:100%;background:none;text-align:left;padding:11px 12px;border-radius:10px;font-size:14px;color:#2b2b3a;margin-bottom:2px}
+.mi.on{background:#5b4fcf;color:#fff;box-shadow:0 4px 12px rgba(91,79,207,.35)}
+.mi.grp.openg{background:#f1f1f7}
+.subm{display:none;padding:2px 0 6px}
+.subm.show{display:block}
+.si{display:block;width:100%;background:none;text-align:left;padding:9px 12px 9px 30px;font-size:13px;color:#4a4a5e;border-radius:10px;margin-bottom:2px}
+.si:before{content:"\\2022";margin-right:10px}
+.si.on{background:#5b4fcf;color:#fff}
+.bar{display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap}
+.bar input{flex:1;min-width:140px;border:1px solid #dcdce8;border-radius:10px;padding:9px 12px;background:#fff}
+.btn{background:#5b4fcf;color:#fff;border-radius:10px;padding:9px 14px;font-size:13px;font-weight:500}
+.btn.g{background:#1d9e75}.btn.r{background:#d64545}.btn.l{background:#eeedfe;color:#4a3fb0}
+.sm{font-size:12px;padding:6px 10px;border-radius:8px}
+.tbl{width:100%;border-collapse:collapse;font-size:13px}
+.wrap{overflow-x:auto}
+.tbl th{text-align:left;font-size:11px;color:#8a8aa0;font-weight:600;text-transform:uppercase;padding:8px 6px;border-bottom:1px solid #eee;white-space:nowrap}
+.tbl td{padding:10px 6px;border-bottom:1px solid #f2f2f6;vertical-align:middle;white-space:nowrap}
+.acts{display:flex;gap:6px}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:5px;background:#ccc}
+.dot.on{background:#e53950}
+.form label{display:block;font-size:12px;color:#6b6b80;margin:10px 0 4px}
+.form input{width:100%;border:1px solid #dcdce8;border-radius:10px;padding:10px 12px}
+.row2{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:14px}
+.login{max-width:360px;margin:16vh auto 0;padding:0 18px}
+.login .card{padding:24px}
+.login h1{font-size:20px;margin:12px 0 4px}
+.toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:#2b2b3a;color:#fff;padding:10px 16px;border-radius:10px;font-size:13px;z-index:50;display:none;max-width:90%}
+.mbg{position:fixed;inset:0;background:rgba(30,30,50,.5);z-index:60;display:flex;align-items:center;justify-content:center;padding:20px}
+.mbox{background:#fff;border-radius:16px;padding:20px;width:100%;max-width:340px}
+.mbox h3{font-size:16px;margin-bottom:12px}
+.mbox input{width:100%;border:1px solid #dcdce8;border-radius:10px;padding:10px 12px;margin-bottom:14px}
+.sw{position:relative;display:inline-block;width:38px;height:22px}
+.sw input{opacity:0;width:0;height:0}
+.sw span{position:absolute;inset:0;background:#d5d5e0;border-radius:22px;transition:.2s}
+.sw span:before{content:'';position:absolute;width:16px;height:16px;left:3px;top:3px;background:#fff;border-radius:50%;transition:.2s}
+.sw input:checked+span{background:#e53950}
+.sw input:checked+span:before{transform:translateX(16px)}
+.st-on{background:#e3f6f2;color:#0d7a62}.st-off{background:#fde8e8;color:#c0392b}.st-live{background:#e53950;color:#fff}
+.pill{font-size:11px;border-radius:6px;padding:2px 8px;font-weight:600}
+.idname{font-size:12px;margin-top:4px;min-height:14px}
+.load{text-align:center;color:#9a9ab0;padding:30px 0}
+</style>
+</head>
+<body>
+<div id="app"></div>
+<div class="toast" id="toast"></div>
+<script>
+var AUTH = null, ME = { role: '', perms: {} };
+try { AUTH = JSON.parse(sessionStorage.getItem('atcAuth') || 'null'); } catch (e) {}
+var PAGE_NAME = 'dashboard';
+var OPEN_GROUP = 'users';
+
+var MENU_ALL = [
+  { id: 'dashboard', label: 'Dashboard', icon: '&#9638;' },
+  { id: 'users', label: 'User Management', items: [
+    ['users', 'Users', 'users'], ['live', 'Live', 'users'], ['hosts', 'Hosts', 'users'], ['agencies', 'Agencies', 'agencies'], ['traders', 'Coin Traders', 'traders']
+  ] },
+  { id: 'engage', label: 'Engagement', items: [['rewards', 'Rewards', 'rewards'], ['store', 'Store', 'store']] },
+  { id: 'finance', label: 'Finance', items: [['coins', 'Add Coins', 'coins'], ['tx', 'Transactions', 'tx'], ['plans', 'Salary Plan', 'salary'], ['salary', 'Salary Summary', 'salary']] },
+  { id: 'system', label: 'System', items: [['team', 'Team Logins', 'master'], ['logout', 'Logout']] }
+];
+var MENU = MENU_ALL;
+var TITLES = { dashboard: 'Dashboard', users: 'Users', live: 'Live', hosts: 'Hosts', agencies: 'Agencies',
+  traders: 'Coin Traders', rewards: 'Rewards', store: 'Store', plans: 'Salary Plan', salary: 'Salary Summary', coins: 'Add Coins', tx: 'Transactions',
+  team: 'Team Logins', myagency: 'My Agency', mycoins: 'My Coins' };
+function buildMenu() {
+  if (ME.role === 'agency') { MENU = [{ id: 'myagency', label: 'My Agency', icon: '&#127970;' }, { id: 'logout', label: 'Logout', icon: '&#10162;' }]; return 'myagency'; }
+  if (ME.role === 'reseller') { MENU = [{ id: 'mycoins', label: 'My Coins', icon: '&#129689;' }, { id: 'logout', label: 'Logout', icon: '&#10162;' }]; return 'mycoins'; }
+  var can = function (perm) { return !perm || (perm === 'master' ? ME.role === 'master' : ME.role === 'master' || !!ME.perms[perm]); };
+  MENU = [];
+  MENU_ALL.forEach(function (m) {
+    if (!m.items) { MENU.push(m); return; }
+    var items = m.items.filter(function (it) { return can(it[2]); });
+    if (items.length) MENU.push({ id: m.id, label: m.label, items: items });
+  });
+  return 'dashboard';
+}
+
+function $(id) { return document.getElementById(id); }
+function esc(s) {
+  return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+function fmt(n) { return Math.round(Number(n) || 0).toLocaleString('en-US'); }
+function initials(n) { n = String(n || '?').trim(); return esc(n.charAt(0).toUpperCase() || '?'); }
+function toast(msg) {
+  var t = $('toast'); t.textContent = msg; t.style.display = 'block';
+  clearTimeout(window._tt); window._tt = setTimeout(function () { t.style.display = 'none'; }, 2600);
+}
+var ASK_CB = null;
+function ask(title, placeholder, cb) {
+  closeAsk();
+  var d = document.createElement('div');
+  d.className = 'mbg'; d.id = 'mbg';
+  d.innerHTML = '<div class="mbox"><h3>' + esc(title) + '</h3>' +
+    (placeholder ? '<input id="mval" placeholder="' + esc(placeholder) + '">' : '') +
+    '<div class="row2" style="margin-top:0"><button class="btn l" onclick="closeAsk()">Cancel</button>' +
+    '<button class="btn" onclick="okAsk()">OK</button></div></div>';
+  document.body.appendChild(d);
+  ASK_CB = cb;
+  if ($('mval')) $('mval').focus();
+}
+function closeAsk() { var d = $('mbg'); if (d) d.remove(); }
+function okAsk() {
+  var v = $('mval') ? $('mval').value.trim() : true;
+  if ($('mval') && !v) { toast('Enter a value'); return; }
+  var cb = ASK_CB; closeAsk(); if (cb) cb(v);
+}
+function when(ts) {
+  if (!ts) return '';
+  var d = new Date(ts);
+  return d.toLocaleDateString('en-GB') + ' ' + d.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
+}
+
+function api(action, data) {
+  var body = data || {};
+  body.action = action;
+  if (AUTH) { if (AUTH.adminKey) body.adminKey = AUTH.adminKey; else { body.email = AUTH.email; body.password = AUTH.password; } }
+  return fetch('/api/admin', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+    .then(function (r) {
+      return r.json().catch(function () { return {}; }).then(function (j) {
+        if (r.status === 403 && j.error === 'Wrong login') { logout(); throw new Error('Wrong Gmail or password'); }
+        if (!r.ok) throw new Error(j.error || ('Error ' + r.status));
+        return j;
+      });
+    });
+}
+
+// ---------- login ----------
+function showLogin() {
+  $('app').innerHTML =
+    '<div class="login"><div class="card">' +
+    '<div class="logo" style="width:44px;height:44px;font-size:15px">AT</div>' +
+    '<h1>ATCLIVE Login</h1><div class="sub">Owner: leave Gmail empty and enter the owner password</div>' +
+    '<div class="form"><input id="em" type="email" placeholder="Gmail" autocomplete="username" style="margin-bottom:8px">' +
+    '<input id="pw" type="password" placeholder="Password" autocomplete="current-password"></div>' +
+    '<button class="btn" style="width:100%;margin-top:14px;padding:11px" onclick="doLogin()">Log in</button>' +
+    '</div></div>';
+  $('pw').addEventListener('keydown', function (e) { if (e.key === 'Enter') doLogin(); });
+}
+function doLogin() {
+  var v = $('pw').value.trim(), em = $('em').value.trim();
+  if (!v) { toast('Enter the password'); return; }
+  AUTH = em ? { email: em, password: v } : { adminKey: v };
+  startSession(true);
+}
+function startSession(save) {
+  api('login').then(function (d) {
+    ME = { role: d.role, name: d.name, perms: d.perms || {}, agencyCode: d.agencyCode || '' };
+    if (save) { try { sessionStorage.setItem('atcAuth', JSON.stringify(AUTH)); } catch (e) {} }
+    PAGE_NAME = buildMenu();
+    showShell();
+  }).catch(function (e) { AUTH = null; try { sessionStorage.removeItem('atcAuth'); } catch (x) {} showLogin(); toast(e.message); });
+}
+function logout() {
+  AUTH = null; ME = { role: '', perms: {} };
+  try { sessionStorage.removeItem('atcAuth'); } catch (e) {}
+  showLogin();
+}
+
+// ---------- shell ----------
+function showShell() {
+  $('app').innerHTML =
+    '<div id="shell"><div class="side-bg" onclick="menu(false)"></div><div class="side" id="side"></div>' +
+    '<div class="top"><button class="burger" onclick="menu(true)">&#9776;</button>' +
+    '<div class="title" id="ptitle"></div><button class="right" onclick="go(PAGE_NAME)">&#8635; Refresh</button></div>' +
+    '<div class="main" id="main"></div></div>';
+  drawMenu();
+  go(PAGE_NAME);
+}
+function menu(open) { $('shell').className = open ? 'open' : ''; }
+function drawMenu() {
+  var roleName = { master: 'Owner', subadmin: 'Sub Admin', agency: 'Agency', reseller: 'Reseller' }[ME.role] || '';
+  var h = '<div class="brand"><div class="logo">AT</div><div>ATCLIVE<div style="font-size:11px;font-weight:400;color:#8a8aa0">' + esc(ME.name || '') + ' &middot; ' + roleName + '</div></div></div>';
+  MENU.forEach(function (m) {
+    if (!m.items) {
+      h += '<button class="mi' + (PAGE_NAME === m.id ? ' on' : '') + '" onclick="go(&quot;' + m.id + '&quot;)"><span>' + m.icon + '&nbsp; ' + m.label + '</span></button>';
+      return;
+    }
+    var open = OPEN_GROUP === m.id;
+    h += '<button class="mi grp' + (open ? ' openg' : '') + '" onclick="toggleGroup(&quot;' + m.id + '&quot;)"><span>' + m.label + '</span><span>' + (open ? '&#8964;' : '&#8250;') + '</span></button>';
+    h += '<div class="subm' + (open ? ' show' : '') + '">';
+    m.items.forEach(function (it) {
+      h += '<button class="si' + (PAGE_NAME === it[0] ? ' on' : '') + '" onclick="go(&quot;' + it[0] + '&quot;)">' + it[1] + '</button>';
+    });
+    h += '</div>';
+  });
+  $('side').innerHTML = h;
+}
+function toggleGroup(id) { OPEN_GROUP = OPEN_GROUP === id ? '' : id; drawMenu(); }
+
+function go(page) {
+  if (page === 'logout') {
+    ask('Log out of the admin panel?', '', logout);
+    return;
+  }
+  PAGE_NAME = page;
+  drawMenu(); menu(false);
+  $('ptitle').textContent = TITLES[page] || '';
+  $('main').innerHTML = '<div class="load">Loading...</div>';
+  var f = { dashboard: pDashboard, users: pUsers, live: pLive, hosts: pHosts, agencies: pAgencies,
+    traders: pTraders, rewards: pRewards, store: pStore, plans: pPlans, salary: pSalary, coins: pCoins, tx: pTx,
+    team: pTeam, myagency: pMyAgency, mycoins: pMyCoins }[page];
+  if (!f) { $('main').innerHTML = '<div class="card empty">Page not found</div>'; return; }
+  f().catch(function (e) { $('main').innerHTML = '<div class="card empty">' + esc(e.message) + '</div>'; });
+}
+
+// ---------- dashboard ----------
+var STATS = [
+  ['users', 'Total Users', '&#128101;', '#7b6cf6,#5b4fcf', '#f1efff'],
+  ['live', 'Live Now', '&#128308;', '#ff7a9c,#e53950', '#fff0f3'],
+  ['hosts', 'Total Hosts', '&#127908;', '#4fc3f7,#1e88e5', '#ebf6ff'],
+  ['agencies', 'Total Agencies', '&#127970;', '#34d399,#0f9b6e', '#e8f9f2'],
+  ['traders', 'Coin Traders', '&#128176;', '#ffb547,#f07b16', '#fff5e8'],
+  ['pending', 'Host Requests', '&#128221;', '#c084fc,#9333ea', '#f7efff'],
+  ['coins', 'Coins in App', '&#129689;', '#facc15,#d4a00a', '#fffbe6'],
+  ['earned', 'Host Earnings', '&#128142;', '#2dd4bf,#0d9488', '#e7faf7']
+];
+function pDashboard() {
+  return api('dashboard').then(function (d) {
+    var h = '<div class="card"><h2>Statistics Overview</h2><div class="sub">Key metrics at a glance</div><div class="stats">';
+    STATS.forEach(function (s) {
+      h += '<div class="stat" style="background:' + s[4] + '"><div class="ico" style="background:linear-gradient(135deg,' + s[3] + ')">' + s[2] + '</div>' +
+        '<div><b>' + fmt(d.stats[s[0]]) + '</b><span>' + s[1] + '</span></div></div>';
+    });
+    h += '</div></div>';
+    h += rankCard('&#127941; Top Contributors', d.topContributors, 'users', '#fff1dc', '#9a5b00', function (p) { return '&#128142; ' + fmt(p.spent); }, 'No gifts sent yet');
+    h += rankCard('&#127919; Top Hosts', d.topHosts, 'hosts', '#e3f1ff', '#1565c0', function (p) { return '&#129689; ' + fmt(p.earned); }, 'No hosts yet');
+    $('main').innerHTML = h;
+  });
+}
+function rankCard(title, list, word, bg, fg, value, emptyText) {
+  var h = '<div class="card"><h2>' + title + '<span class="badge" style="background:' + bg + ';color:' + fg + '">' + list.length + ' ' + word + '</span></h2><div style="height:10px"></div>';
+  if (!list.length) return h + '<div class="empty">' + emptyText + '</div></div>';
+  list.forEach(function (p, i) {
+    var cls = i < 3 ? ' r' + (i + 1) : '';
+    var tag = p.hostAgency && p.hostAgency !== 'owner' ? '<span class="tag">AG-' + esc(p.hostAgency) + '</span>' : '';
+    h += '<div class="rank' + cls + '"><div class="medal">' + (i < 3 ? '&#9733;' : (i + 1)) + '</div><div class="av">' + initials(p.name) + '</div>' +
+      '<div class="who"><div>' + esc(p.name) + '</div><small>' + esc(p.shortId) + '</small>' + tag + '</div>' +
+      '<div class="amt" style="color:#d18a00">' + value(p) + '</div></div>';
+  });
+  return h + '</div>';
+}
+
+// ---------- people tables ----------
+var LIST = [];
+function roleTags(p) {
+  var t = '';
+  if (p.live) t += '<span class="tag r">LIVE</span>';
+  if (p.host) t += '<span class="tag">Host &middot; ' + (p.hostAgency === 'owner' ? 'Direct' : esc(p.hostAgencyName || 'Agency') + ' ' + esc(p.hostAgency)) + '</span>';
+  if (p.agency) t += '<span class="tag p">Agency owner &middot; ' + esc(p.agencyName || 'Agency') + ' ' + esc(p.agency) + '</span>';
+  if (p.reseller) t += '<span class="tag o">Trader</span>';
+  return t;
+}
+function userRow(p, mode) {
+  var acts = '<button class="btn g sm" onclick="coinsFor(&quot;' + esc(p.shortId) + '&quot;)">Coins</button>';
+  if (mode === 'users' || mode === 'traders') {
+    acts += '<button class="btn ' + (p.reseller ? 'r' : 'l') + ' sm" onclick="setFlag(&quot;set_reseller&quot;,&quot;' + esc(p.shortId) + '&quot;,' + !p.reseller + ')">' + (p.reseller ? 'Remove trader' : 'Make trader') + '</button>';
+  }
+  if (mode === 'users' || mode === 'hosts') {
+    acts += '<button class="btn ' + (p.host ? 'r' : 'l') + ' sm" onclick="setFlag(&quot;set_host&quot;,&quot;' + esc(p.shortId) + '&quot;,' + !p.host + ')">' + (p.host ? 'Remove host' : 'Make host') + '</button>';
+  }
+  var extra = mode === 'hosts'
+    ? '<td>' + (p.hostAgency === 'owner' ? 'Direct' : 'AG-' + esc(p.hostAgency)) + '</td><td>' + esc(p.hostType) + '</td><td>&#128142; ' + fmt(p.earned) + '</td>'
+    : '<td>&#129689; ' + fmt(p.coins) + '</td><td>&#128142; ' + fmt(p.earned) + '</td>';
+  return '<tr><td><div style="display:flex;align-items:center;gap:8px"><div class="av" style="width:30px;height:30px;font-size:12px">' + initials(p.name) + '</div>' +
+    '<div><div>' + esc(p.name) + roleTags(p) + '</div><small style="color:#8a8aa0">ID ' + esc(p.shortId) + '</small></div></div></td>' +
+    extra + '<td><div class="acts">' + acts + '</div></td></tr>';
+}
+function sw(checked, call) {
+  return '<label class="sw"><input type="checkbox"' + (checked ? ' checked' : '') + ' onchange="' + call + '"><span></span></label>';
+}
+function statusPill(p) {
+  if (p.idBan || p.deviceBan) return '<span class="pill st-off">Banned</span>';
+  if (p.live) return '<span class="pill st-live">Live</span>';
+  var on = p.lastSeen && Date.now() - p.lastSeen < 10 * 60 * 1000;
+  return on ? '<span class="pill st-on">Online</span>' : '<span class="pill st-off">Offline</span>';
+}
+function bigUserRow(p) {
+  var id = esc(p.shortId);
+  var q = '&quot;';
+  return '<tr><td><div style="display:flex;align-items:center;gap:8px"><div class="av" style="width:30px;height:30px;font-size:12px">' + initials(p.name) + '</div>' +
+    '<div><div>' + esc(p.name) + roleTags(p) + '</div><small style="color:#8a8aa0">ID ' + id + '</small></div></div></td>' +
+    '<td>' + statusPill(p) + '</td>' +
+    '<td>' + sw(p.idBan, 'banFlag(' + q + 'set_ban' + q + ',' + q + id + q + ',' + q + 'id' + q + ',this)') + '</td>' +
+    '<td>' + sw(p.liveBan, 'banFlag(' + q + 'set_ban' + q + ',' + q + id + q + ',' + q + 'live' + q + ',this)') + '</td>' +
+    '<td>' + sw(p.deviceBan, 'banFlag(' + q + 'set_device_ban' + q + ',' + q + id + q + ',' + q + q + ',this)') + '</td>' +
+    '<td><button class="btn l sm" onclick="showDevices(' + q + id + q + ')">&#128241; ' + p.devices + '</button></td>' +
+    '<td>&#129689; ' + fmt(p.coins) + '</td><td>&#128142; ' + fmt(p.earned) + '</td>' +
+    '<td>' + esc(when(p.firstSeen)) + '</td>' +
+    '<td><div class="acts"><button class="btn g sm" onclick="coinsFor(' + q + id + q + ')">Coins</button>' +
+    '<button class="btn ' + (p.reseller ? 'r' : 'l') + ' sm" onclick="setFlag(' + q + 'set_reseller' + q + ',' + q + id + q + ',' + !p.reseller + ')">' + (p.reseller ? 'Remove trader' : 'Make trader') + '</button>' +
+    '<button class="btn ' + (p.host ? 'r' : 'l') + ' sm" onclick="setFlag(' + q + 'set_host' + q + ',' + q + id + q + ',' + !p.host + ')">' + (p.host ? 'Remove host' : 'Make host') + '</button></div></td></tr>';
+}
+function banFlag(action, shortId, kind, el) {
+  var on = el.checked;
+  api(action, { shortId: shortId, kind: kind, on: on }).then(function () {
+    toast(on ? 'Banned' : 'Unbanned'); go(PAGE_NAME);
+  }).catch(function (e) { el.checked = !on; toast(e.message); });
+}
+function showDevices(shortId) {
+  api('devices', { shortId: shortId }).then(function (d) {
+    var h = '<div class="mbox" style="max-height:80vh;overflow-y:auto"><h3>Devices of ID ' + esc(shortId) + '</h3>';
+    if (!d.devices.length) h += '<div class="empty">No device known yet. It appears after this user opens the new app version.</div>';
+    d.devices.forEach(function (dv, i) {
+      h += '<div style="margin-bottom:12px"><div style="font-size:12px;color:#8a8aa0;margin-bottom:6px">Device ' + (i + 1) + ' &middot; ' + esc(dv.device.slice(0, 12)) + (dv.banned ? ' <span class="pill st-off">Banned</span>' : '') + '</div>';
+      h += '<div style="font-size:13px;margin-bottom:6px">' + dv.accounts.length + ' account(s) on this device</div>';
+      dv.accounts.forEach(function (p) {
+        h += '<div class="rank"><div class="av" style="width:30px;height:30px;font-size:12px">' + initials(p.name) + '</div><div class="who"><div>' + esc(p.name) + roleTags(p) + '</div><small>ID ' + esc(p.shortId) + '</small></div>' + statusPill(p) + '</div>';
+      });
+      h += '</div>';
+    });
+    h += '<button class="btn" style="width:100%" onclick="closeAsk()">Close</button></div>';
+    closeAsk();
+    var bg = document.createElement('div'); bg.className = 'mbg'; bg.id = 'mbg'; bg.innerHTML = h;
+    document.body.appendChild(bg);
+  }).catch(function (e) { toast(e.message); });
+}
+function peopleTable(mode, emptyText) {
+  var q = ($('q') ? $('q').value : '').trim().toLowerCase();
+  var rows = LIST.filter(function (p) {
+    return !q || String(p.shortId).indexOf(q) >= 0 || String(p.name).toLowerCase().indexOf(q) >= 0;
+  });
+  var head = mode === 'hosts'
+    ? '<th>User</th><th>Agency</th><th>Type</th><th>Earned</th><th>Actions</th>'
+    : mode === 'users'
+      ? '<th>User</th><th>Status</th><th>ID ban</th><th>Live ban</th><th>Device ban</th><th>Devices</th><th>Coins</th><th>Earned</th><th>Created at</th><th>Actions</th>'
+      : '<th>User</th><th>Coins</th><th>Earned</th><th>Actions</th>';
+  var body = rows.map(function (p) { return mode === 'users' ? bigUserRow(p) : userRow(p, mode); }).join('');
+  $('tbl').innerHTML = rows.length
+    ? '<div class="wrap"><table class="tbl"><tr>' + head + '</tr>' + body + '</table></div><div class="sub" style="margin-top:10px">Showing ' + rows.length + ' of ' + LIST.length + ' entries</div>'
+    : '<div class="empty">' + emptyText + '</div>';
+}
+function peoplePage(action, mode, emptyText, topHtml) {
+  return api(action).then(function (d) {
+    LIST = d.users || [];
+    $('main').innerHTML = (topHtml || '') + '<div class="card"><div class="bar"><input id="q" placeholder="Search by ID or name"></div><div id="tbl"></div></div>';
+    $('q').addEventListener('input', function () { peopleTable(mode, emptyText); });
+    peopleTable(mode, emptyText);
+  });
+}
+function pUsers() {
+  return peoplePage('users', 'users', 'No users found').then(function () {
+    var n = LIST.length, coins = 0, banned = 0, live = 0;
+    LIST.forEach(function (p) { coins += p.coins; if (p.idBan || p.deviceBan) banned++; if (p.live) live++; });
+    var top = '<div class="card"><div class="stats">' +
+      '<div class="stat" style="background:#f1efff"><div class="ico" style="background:linear-gradient(135deg,#7b6cf6,#5b4fcf)">&#128101;</div><div><b>' + fmt(n) + '</b><span>Total users</span></div></div>' +
+      '<div class="stat" style="background:#fff0f3"><div class="ico" style="background:linear-gradient(135deg,#ff7a9c,#e53950)">&#128308;</div><div><b>' + fmt(live) + '</b><span>Live now</span></div></div>' +
+      '<div class="stat" style="background:#fde8e8"><div class="ico" style="background:linear-gradient(135deg,#f87171,#c0392b)">&#128683;</div><div><b>' + fmt(banned) + '</b><span>Banned users</span></div></div>' +
+      '<div class="stat" style="background:#fffbe6"><div class="ico" style="background:linear-gradient(135deg,#facc15,#d4a00a)">&#129689;</div><div><b>' + fmt(coins) + '</b><span>Total coins</span></div></div>' +
+      '</div></div>';
+    $('main').insertAdjacentHTML('afterbegin', top);
+  });
+}
+function pLive() { return peoplePage('live', 'live', 'No one is live right now'); }
+function pHosts() {
+  var top = '<div class="card"><h2>Make a host directly</h2><div class="sub">Without an agency</div>' +
+    '<div class="bar"><input id="hid" data-id="1" placeholder="User ID (e.g. 10002)" inputmode="numeric">' +
+    '<button class="btn" onclick="setFlag(&quot;set_host&quot;,$(&quot;hid&quot;).value,true)">Make host</button></div></div>';
+  return peoplePage('hosts', 'hosts', 'No hosts yet', top);
+}
+function pTraders() {
+  var top = '<div class="card"><h2>Create reseller</h2><div class="sub">The reseller logs in to its own dashboard with this Gmail and password and sends coins to users</div><div class="form">' +
+    '<label>User ID</label><input id="tid" data-id="1" inputmode="numeric" placeholder="10002">' +
+    '<label>Reseller name</label><input id="tname" placeholder="BD Coins">' +
+    '<label>Gmail</label><input id="tem" type="email" placeholder="bdcoins@gmail.com">' +
+    '<label>Phone (optional)</label><input id="tph" inputmode="tel" placeholder="01XXXXXXXXX">' +
+    '<label>Password (at least 6 letters)</label><input id="tpw" placeholder="Password"></div>' +
+    '<button class="btn" style="margin-top:12px;width:100%" onclick="makeReseller()">+ Create reseller</button></div>';
+  return peoplePage('traders', 'traders', 'No coin traders yet', top);
+}
+function makeReseller() {
+  var b = { shortId: $('tid').value.trim(), name: $('tname').value.trim(), email: $('tem').value.trim(), phone: $('tph').value.trim(), password: $('tpw').value };
+  if (!b.shortId) { toast('Enter the user ID'); return; }
+  if (!b.name) { toast('Enter the reseller name'); return; }
+  if (!b.email) { toast('Enter the Gmail'); return; }
+  if (b.password.length < 6) { toast('Password must be at least 6 characters'); return; }
+  api('create_reseller_full', b).then(function () { toast('Reseller created'); go('traders'); }).catch(function (e) { toast(e.message); });
+}
+
+function setFlag(action, shortId, on) {
+  shortId = String(shortId || '').trim();
+  if (!shortId) { toast('Enter a user ID'); return; }
+  var run = function () {
+    api(action, { shortId: shortId, on: on }).then(function () { toast('Done'); go(PAGE_NAME); })
+      .catch(function (e) { toast(e.message); });
+  };
+  if (on) run(); else ask('Are you sure?', '', run);
+}
+function coinsFor(shortId) {
+  ask('Coins for ID ' + shortId + ' (minus to remove, e.g. -500)', '1000', function (v) {
+    api('add_coins', { shortId: shortId, amount: v }).then(function (d) {
+      toast('Done. New balance: ' + fmt(d.coins)); go(PAGE_NAME);
+    }).catch(function (e) { toast(e.message); });
+  });
+}
+
+// ---------- agencies ----------
+function pAgencies() {
+  return api('agencies').then(function (d) {
+    var h = '<div class="card"><h2>Create agency</h2><div class="sub">The agency logs in to its own dashboard with this Gmail and password</div><div class="form">' +
+      '<label>User ID</label><input id="aid" data-id="1" placeholder="10002" inputmode="numeric">' +
+      '<label>Agency name</label><input id="aname" placeholder="BD Agency">' +
+      '<label>Username</label><input id="auser" placeholder="bdagency">' +
+      '<label>Gmail</label><input id="aem" type="email" placeholder="bdagency@gmail.com">' +
+      '<label>Phone</label><input id="aph" inputmode="tel" placeholder="01XXXXXXXXX">' +
+      '<label>Password (at least 6 letters)</label><input id="apw" placeholder="Password"></div>' +
+      '<button class="btn" style="margin-top:12px;width:100%" onclick="makeAgency()">+ Create agency</button></div>';
+    h += '<div class="card"><h2>All agencies<span class="badge" style="background:#eeedfe;color:#4a3fb0">' + d.agencies.length + '</span></h2><div style="height:10px"></div>';
+    if (!d.agencies.length) h += '<div class="empty">No agencies yet</div>';
+    else {
+      h += '<div class="wrap"><table class="tbl"><tr><th>Agency</th><th>Owner</th><th>Hosts</th><th>Requests</th><th>Income</th><th>Actions</th></tr>';
+      d.agencies.forEach(function (a) {
+        h += '<tr><td><div style="display:flex;align-items:center;gap:8px"><div class="av" style="width:30px;height:30px;font-size:12px;background:linear-gradient(135deg,#34d399,#0f9b6e)">' + initials(a.name) + '</div>' +
+          '<div><div>' + esc(a.name) + '</div><small style="color:#8a8aa0">AG-' + esc(a.agencyCode) + '</small></div></div></td>' +
+          '<td>' + esc(a.ownerName) + '<br><small style="color:#8a8aa0">ID ' + esc(a.ownerId) + '</small></td>' +
+          '<td>' + a.hosts + '</td><td>' + a.requests + '</td><td>&#128142; ' + fmt(a.income) + '</td>' +
+          '<td><div class="acts"><button class="btn l sm" onclick="agencyHosts(&quot;' + esc(a.agencyCode) + '&quot;)">Hosts</button>' +
+          '<button class="btn r sm" onclick="removeAgency(&quot;' + esc(a.agencyCode) + '&quot;)">Remove</button></div></td></tr>';
+      });
+      h += '</table></div>';
+    }
+    h += '</div><div id="ahosts"></div>';
+    $('main').innerHTML = h;
+  });
+}
+function makeAgency() {
+  var id = $('aid').value.trim(), name = $('aname').value.trim();
+  var b = { shortId: id, agencyName: name, username: $('auser').value.trim(), email: $('aem').value.trim(), phone: $('aph').value.trim(), password: $('apw').value };
+  if (!id) { toast('Enter the user ID'); return; }
+  if (!name) { toast('Enter the agency name'); return; }
+  if (!b.email) { toast('Enter the Gmail'); return; }
+  if (b.password.length < 6) { toast('Password must be at least 6 characters'); return; }
+  api('create_agency_full', b).then(function (d) {
+    toast(d.already ? 'This user already has agency ' + d.agencyCode : 'Agency created: ' + d.agencyCode);
+    go('agencies');
+  }).catch(function (e) { toast(e.message); });
+}
+function removeAgency(code) {
+  ask('Remove agency ' + code + '? All its hosts will lose host status.', '', function () {
+    api('remove_agency', { agencyCode: code }).then(function () { toast('Agency removed'); go('agencies'); })
+      .catch(function (e) { toast(e.message); });
+  });
+}
+function agencyHosts(code) {
+  api('agency_hosts', { agencyCode: code }).then(function (d) {
+    var h = '<div class="card"><h2>Hosts of AG-' + esc(code) + '</h2><div style="height:10px"></div>';
+    if (!d.users.length) h += '<div class="empty">No hosts in this agency</div>';
+    d.users.forEach(function (p) {
+      h += '<div class="rank"><div class="av">' + initials(p.name) + '</div><div class="who"><div>' + esc(p.name) + roleTags(p) + '</div><small>ID ' + esc(p.shortId) + '</small></div>' +
+        '<div class="amt" style="color:#d18a00">&#128142; ' + fmt(p.earned) + '</div></div>';
+    });
+    $('ahosts').innerHTML = h + '</div>';
+    $('ahosts').scrollIntoView({ behavior: 'smooth' });
+  }).catch(function (e) { toast(e.message); });
+}
+
+// ---------- finance ----------
+function pCoins() {
+  $('main').innerHTML =
+    '<div class="card"><h2>Add or remove coins</h2><div class="sub">Only the owner can create coins</div><div class="form">' +
+    '<label>User ID</label><input id="cid" data-id="1" placeholder="10001" inputmode="numeric">' +
+    '<label>Number of coins</label><input id="camt" placeholder="1000" inputmode="numeric"></div>' +
+    '<div class="row2"><button class="btn g" onclick="coinAct(1)">+ Add coins</button><button class="btn r" onclick="coinAct(-1)">- Remove coins</button></div>' +
+    '<button class="btn l" style="width:100%;margin-top:8px" onclick="checkBalance()">View balance</button>' +
+    '<div id="cres" style="margin-top:12px"></div></div>';
+  return Promise.resolve();
+}
+function coinAct(sign) {
+  var id = $('cid').value.trim(), n = parseInt($('camt').value, 10);
+  if (!id) { toast('Enter a user ID'); return; }
+  if (!(n > 0)) { toast('Enter a number of coins'); return; }
+  api('add_coins', { shortId: id, amount: sign * n }).then(function (d) {
+    $('cres').innerHTML = '<div class="rank r1"><div class="who"><div>ID ' + esc(id) + '</div><small>' + (sign > 0 ? 'Added ' : 'Removed ') + fmt(n) + ' coins</small></div><div class="amt">&#129689; ' + fmt(d.coins) + '</div></div>';
+    $('camt').value = '';
+  }).catch(function (e) { toast(e.message); });
+}
+function checkBalance() {
+  var id = $('cid').value.trim();
+  if (!id) { toast('Enter a user ID'); return; }
+  api('balance', { shortId: id }).then(function (d) {
+    var p = d.user;
+    $('cres').innerHTML = '<div class="rank"><div class="av">' + initials(p.name) + '</div><div class="who"><div>' + esc(p.name) + roleTags(p) + '</div><small>ID ' + esc(p.shortId) + ' &middot; Earned ' + fmt(p.earned) + '</small></div><div class="amt">&#129689; ' + fmt(p.coins) + '</div></div>';
+  }).catch(function (e) { toast(e.message); });
+}
+var TX_NAMES = { transfer: 'Trader transfer', admin_add: 'Owner added', admin_remove: 'Owner removed',
+  reward_daily: 'Daily check-in reward', reward_live: 'Host live reward', salary: 'Salary',
+  store_buy: 'Store purchase', store_gift: 'Store item given free' };
+
+// ---------- store ----------
+var SITEMS = [], SEDIT = null;
+var STYPES = { frame: ['Frame', '#fff1dc', '#9a5b00', '&#128081;'], entry: ['Entry', '#fde8f0', '#a3245a', '&#128663;'], vip: ['VIP', '#eeedfe', '#4a3fb0', '&#128142;'] };
+function itemPic(it, size) {
+  var t = STYPES[it.type] || STYPES.frame;
+  size = size || 44;
+  if (it.image) return '<img src="' + esc(it.image) + '" style="width:' + size + 'px;height:' + size + 'px;border-radius:12px;object-fit:cover;flex-shrink:0;background:' + t[1] + '">';
+  return '<div class="ico" style="width:' + size + 'px;height:' + size + 'px;background:' + t[1] + ';color:' + t[2] + ';box-shadow:none">' + t[3] + '</div>';
+}
+function typeTag(type) {
+  var t = STYPES[type] || STYPES.frame;
+  return '<span class="tag" style="background:' + t[1] + ';color:' + t[2] + ';margin-left:0">' + t[0] + '</span>';
+}
+function pStore() {
+  return api('store_items').then(function (d) {
+    SITEMS = d.items || [];
+    drawStore();
+  });
+}
+function drawStore() {
+  var e = SEDIT || { type: 'frame', name: '', price: '', days: 30, image: '', active: true };
+  var h = '<div class="card"><h2>' + (e.id ? 'Edit item' : 'Add item') + '</h2><div class="sub">Frames, entry effects and VIP that users buy with coins</div><div class="form">' +
+    '<label>Type</label><div class="bar" style="margin:0">' +
+    ['frame', 'entry', 'vip'].map(function (t) {
+      return '<button class="btn ' + (e.type === t ? '' : 'l') + ' sm" onclick="setEdit(&quot;type&quot;,&quot;' + t + '&quot;)">' + STYPES[t][0] + '</button>';
+    }).join('') + '</div>' +
+    '<label>Name</label><input id="s_name" value="' + esc(e.name) + '" placeholder="Golden Crown">' +
+    '<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px"><div><label>Price (coins)</label><input id="s_price" inputmode="numeric" value="' + esc(e.price) + '" placeholder="200000"></div>' +
+    '<div><label>Days</label><input id="s_days" inputmode="numeric" value="' + esc(e.days) + '" placeholder="30"></div></div>' +
+    '<label>Picture link (optional, starts with https://)</label><input id="s_img" value="' + esc(e.image) + '" placeholder="https://i.ibb.co/.../frame.png"></div>' +
+    '<div style="display:flex;align-items:center;gap:10px;margin-top:12px"><span style="font-size:13px">Show in shop</span>' +
+    '<label class="sw"><input type="checkbox" id="s_act"' + (e.active !== false ? ' checked' : '') + '><span></span></label>' +
+    (e.id ? '<button class="btn l sm" style="margin-left:auto" onclick="cancelEdit()">Cancel</button>' : '') +
+    '<button class="btn"' + (e.id ? '' : ' style="margin-left:auto"') + ' onclick="saveItem()">' + (e.id ? 'Save changes' : '+ Add item') + '</button></div></div>';
+
+  h += '<div class="card"><h2>Store items<span class="badge" style="background:#eeedfe;color:#4a3fb0">' + SITEMS.length + '</span></h2><div style="height:10px"></div>';
+  if (!SITEMS.length) h += '<div class="empty">No items yet</div>';
+  SITEMS.forEach(function (it, i) {
+    h += '<div class="rank" style="' + (it.active === false ? 'opacity:.55' : '') + '">' + itemPic(it) +
+      '<div class="who"><div>' + esc(it.name) + '</div><small>' + typeTag(it.type) + ' ' + it.days + ' days' + (it.active === false ? ' &middot; Hidden' : '') + '</small></div>' +
+      '<div style="text-align:right"><div class="amt" style="color:#d18a00">&#129689; ' + fmt(it.price) + '</div>' +
+      '<div class="acts" style="margin-top:4px"><button class="btn l sm" onclick="editItem(' + i + ')">Edit</button><button class="btn r sm" onclick="delItem(' + i + ')">Delete</button></div></div></div>';
+  });
+  h += '</div>';
+
+  var opts = SITEMS.map(function (it) { return '<option value="' + esc(it.id) + '">' + esc(STYPES[it.type] ? STYPES[it.type][0] : '') + ' - ' + esc(it.name) + '</option>'; }).join('');
+  h += '<div class="card"><h2>Give for free</h2><div class="sub">No coins are taken from the user</div><div class="form">' +
+    '<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px"><div><label>User ID</label><input id="g_id" data-id="1" inputmode="numeric" placeholder="10002"></div>' +
+    '<div><label>Days</label><input id="g_days" inputmode="numeric" value="30"></div></div>' +
+    '<label>Item</label><select id="g_item" style="width:100%;border:1px solid #dcdce8;border-radius:10px;padding:10px 12px;font:inherit;background:#fff">' + opts + '</select></div>' +
+    '<div class="row2"><button class="btn g" onclick="giveItem()">Give item</button><button class="btn l" onclick="userItems()">See user items</button></div>' +
+    '<div id="g_res" style="margin-top:12px"></div></div>';
+  $('main').innerHTML = h;
+}
+function setEdit(k, v) { SEDIT = readEdit(); SEDIT[k] = v; drawStore(); }
+function readEdit() {
+  var e = SEDIT || { type: 'frame' };
+  return { id: e.id, type: e.type, name: $('s_name').value, price: $('s_price').value, days: $('s_days').value, image: $('s_img').value, active: $('s_act').checked };
+}
+function editItem(i) { SEDIT = Object.assign({}, SITEMS[i]); drawStore(); window.scrollTo(0, 0); }
+function cancelEdit() { SEDIT = null; drawStore(); }
+function saveItem() {
+  var e = readEdit();
+  if (!e.name.trim()) { toast('Enter a name'); return; }
+  if (e.price === '') { toast('Enter a price'); return; }
+  api('store_save', { item: e }).then(function () { toast(e.id ? 'Item saved' : 'Item added'); SEDIT = null; go('store'); })
+    .catch(function (err) { toast(err.message); });
+}
+function delItem(i) {
+  var it = SITEMS[i];
+  ask('Delete ' + it.name + ' from the store?', '', function () {
+    api('store_delete', { id: it.id }).then(function () { toast('Item deleted'); go('store'); })
+      .catch(function (e) { toast(e.message); });
+  });
+}
+function giveItem() {
+  var id = $('g_id').value.trim(), days = $('g_days').value.trim(), item = $('g_item').value;
+  if (!id) { toast('Enter a user ID'); return; }
+  if (!item) { toast('Add an item first'); return; }
+  api('store_give', { shortId: id, itemId: item, days: days }).then(function () { toast('Item given to ID ' + id); userItems(); })
+    .catch(function (e) { toast(e.message); });
+}
+function userItems() {
+  var id = $('g_id').value.trim();
+  if (!id) { toast('Enter a user ID'); return; }
+  api('user_items', { shortId: id }).then(function (d) {
+    var h = '<div style="font-size:13px;margin-bottom:6px">Items of ID ' + esc(id) + '</div>';
+    if (!d.items.length) h += '<div class="empty" style="padding:10px 0">No items</div>';
+    d.items.forEach(function (it) {
+      var left = Math.ceil((it.expires - Date.now()) / 86400000);
+      h += '<div class="rank">' + itemPic(it, 36) + '<div class="who"><div>' + esc(it.name) + (it.equipped ? ' <span class="tag">In use</span>' : '') + '</div><small>' + typeTag(it.type) + ' ' + left + ' days left</small></div>' +
+        '<button class="btn r sm" onclick="takeItem(&quot;' + esc(id) + '&quot;,&quot;' + esc(it.id) + '&quot;)">Remove</button></div>';
+    });
+    $('g_res').innerHTML = h;
+  }).catch(function (e) { toast(e.message); });
+}
+function takeItem(shortId, itemId) {
+  ask('Remove this item from ID ' + shortId + '?', '', function () {
+    api('store_take', { shortId: shortId, itemId: itemId }).then(function () { toast('Item removed'); userItems(); })
+      .catch(function (e) { toast(e.message); });
+  });
+}
+
+// ---------- salary ----------
+var PLANS = [];
+function pPlans() {
+  return api('salary_plans').then(function (d) {
+    PLANS = d.plans || [];
+    drawPlans();
+  });
+}
+function drawPlans() {
+  var h = '<div class="card"><h2>Salary plan<button class="btn sm" style="margin-left:auto" onclick="addPlan()">+ Add plan</button></h2>' +
+    '<div class="sub">Host reaches the gift target in a month and gets this salary in coins.</div>';
+  if (!PLANS.length) h += '<div class="empty">No plans yet. Tap + Add plan.</div>';
+  PLANS.forEach(function (p, i) {
+    h += '<div style="border:1px solid #ececf3;border-radius:12px;padding:10px;margin-bottom:8px">' +
+      '<div style="display:flex;align-items:center;margin-bottom:6px"><b style="font-size:13px">Plan ' + (i + 1) + '</b>' +
+      '<button class="btn r sm" style="margin-left:auto" onclick="delPlan(' + i + ')">Delete</button></div>' +
+      '<div class="form" style="display:grid;grid-template-columns:1fr 1fr;gap:6px">' +
+      '<div><label style="margin-top:0">Gift target (coins)</label><input inputmode="numeric" value="' + (p.target || '') + '" oninput="PLANS[' + i + '].target=this.value" placeholder="100000"></div>' +
+      '<div><label style="margin-top:0">Salary (coins)</label><input inputmode="numeric" value="' + (p.salary || '') + '" oninput="PLANS[' + i + '].salary=this.value" placeholder="100000"></div>' +
+      '</div></div>';
+  });
+  h += '<button class="btn g" style="width:100%;margin-top:6px" onclick="savePlans()">Save plans</button></div>';
+  $('main').innerHTML = h;
+}
+function addPlan() { PLANS.push({ target: '', salary: '' }); drawPlans(); }
+function delPlan(i) { PLANS.splice(i, 1); drawPlans(); }
+function savePlans() {
+  var bad = PLANS.some(function (p) { return !(parseInt(p.target, 10) > 0) || !(parseInt(p.salary, 10) > 0); });
+  if (bad) { toast('Every plan needs a target and a salary'); return; }
+  api('salary_save', { plans: PLANS }).then(function (d) { PLANS = d.plans; drawPlans(); toast('Plans saved'); })
+    .catch(function (e) { toast(e.message); });
+}
+var SAL_MONTH = '';
+function pSalary() {
+  return api('salary_summary', { month: SAL_MONTH }).then(function (d) {
+    SAL_MONTH = d.month;
+    var opts = d.months.map(function (m) { return '<option' + (m === d.month ? ' selected' : '') + '>' + esc(m) + '</option>'; }).join('');
+    var tt = 0, paid = 0;
+    d.rows.forEach(function (r) { tt += r.salary; if (r.paid) paid++; });
+    var h = '<div class="card"><div class="stats">' +
+      '<div class="stat" style="background:#f1efff"><div class="ico" style="background:linear-gradient(135deg,#7b6cf6,#5b4fcf)">&#127908;</div><div><b>' + d.rows.length + '</b><span>Hosts</span></div></div>' +
+      '<div class="stat" style="background:#fffbe6"><div class="ico" style="background:linear-gradient(135deg,#facc15,#d4a00a)">&#129689;</div><div><b>' + fmt(tt) + '</b><span>Total salary (coins)</span></div></div>' +
+      '<div class="stat" style="background:#fff5e8"><div class="ico" style="background:linear-gradient(135deg,#ffb547,#f07b16)">&#10003;</div><div><b>' + paid + '</b><span>Paid</span></div></div>' +
+      '</div></div>';
+    h += '<div class="card"><h2>Salary summary<select id="smonth" style="margin-left:auto;border:1px solid #dcdce8;border-radius:8px;padding:5px 8px;font:inherit" onchange="SAL_MONTH=this.value;go(&quot;salary&quot;)">' + opts + '</select></h2>' +
+      '<div class="sub">Gift coins received this month and the salary by plan</div>';
+    if (!d.plans.length) h += '<div class="sub" style="color:#c0392b">No salary plan yet. Add one in Finance &rarr; Salary Plan.</div>';
+    if (!d.rows.length) h += '<div class="empty">No hosts for this month</div>';
+    else {
+      h += '<div class="wrap"><table class="tbl"><tr><th>#</th><th>Host ID</th><th>Name</th><th>Agency</th><th>Gifts</th><th>Salary (coins)</th><th>Status</th></tr>';
+      d.rows.forEach(function (r, i) {
+        var has = r.salary > 0;
+        h += '<tr><td>' + (i + 1) + '</td><td>' + esc(r.shortId) + '</td><td>' + esc(r.name) + '</td><td>' + esc(r.agency || '-') + '</td>' +
+          '<td>&#128142; ' + fmt(r.gifts) + '</td><td>&#129689; ' + fmt(r.salary) + '</td><td>' +
+          (!has ? '<span style="color:#9a9ab0">No target</span>' : r.paid ? '<span class="pill st-on">&#10003; Paid</span>' :
+            '<button class="btn g sm" onclick="paySalary(&quot;' + esc(r.shortId) + '&quot;,' + r.salary + ')">Pay</button>') +
+          '</td></tr>';
+      });
+      h += '<tr style="font-weight:600"><td></td><td colspan="4">Total</td><td>&#129689; ' + fmt(tt) + '</td><td></td></tr></table></div>';
+    }
+    $('main').innerHTML = h + '</div>';
+  });
+}
+function paySalary(shortId, amount) {
+  ask('Pay ' + fmt(amount) + ' coins salary to ID ' + shortId + '?', '', function () {
+    api('salary_pay', { shortId: shortId, month: SAL_MONTH, amount: amount }).then(function () { toast('Salary paid'); go('salary'); })
+      .catch(function (e) { toast(e.message); });
+  });
+}
+
+// ---------- rewards ----------
+var RLIST = [];
+function pRewards() {
+  return api('rewards').then(function (d) {
+    var c = d.config || {}, dl = c.daily || {}, lv = c.live || {};
+    RLIST = d.users || [];
+    var blocked = RLIST.filter(function (p) { return p.rewardBlocked; }).length;
+    var h = '<div class="card"><div class="stats">' +
+      '<div class="stat" style="background:#e8f9f2"><div class="ico" style="background:linear-gradient(135deg,#34d399,#0f9b6e)">&#127873;</div><div><b>' + fmt(d.paid) + '</b><span>Coins given as rewards</span></div></div>' +
+      '<div class="stat" style="background:#fde8e8"><div class="ico" style="background:linear-gradient(135deg,#f87171,#c0392b)">&#128683;</div><div><b>' + blocked + '</b><span>IDs with reward off</span></div></div>' +
+      '</div></div>';
+    h += rewardCard('daily', '&#128197; Daily Check-in', 'User opens the app once a day and gets coins', dl, false);
+    h += rewardCard('live', '&#127908; Host Live Reward', 'Host gets coins after staying live long enough, once a day', lv, true);
+    h += '<div class="card"><h2>Reward per ID</h2><div class="sub">Turn the switch off for any ID that should not get rewards (fake or test IDs)</div>' +
+      '<div class="bar"><input id="rq" placeholder="Search by ID or name"></div><div id="rtbl"></div></div>';
+    $('main').innerHTML = h;
+    $('rq').addEventListener('input', rewardTable);
+    rewardTable();
+  });
+}
+function rewardCard(kind, title, sub, cfg, withMinutes) {
+  var on = cfg.on === true;
+  return '<div class="card"><h2>' + title + '<span class="pill ' + (on ? 'st-on' : 'st-off') + '" style="margin-left:auto">' + (on ? 'Active' : 'Off') + '</span></h2>' +
+    '<div class="sub">' + sub + '</div><div class="form">' +
+    '<label>Reward amount (coins)</label><input id="ra_' + kind + '" inputmode="numeric" value="' + (cfg.amount || '') + '" placeholder="100">' +
+    (withMinutes ? '<label>Live time needed (minutes)</label><input id="rm_' + kind + '" inputmode="numeric" value="' + (cfg.minutes || 60) + '" placeholder="60">' : '') +
+    '</div><div style="display:flex;align-items:center;gap:10px;margin-top:14px"><span style="font-size:13px">Active</span>' +
+    '<label class="sw"><input type="checkbox" id="ro_' + kind + '"' + (on ? ' checked' : '') + '><span></span></label>' +
+    '<button class="btn" style="margin-left:auto" onclick="saveReward(&quot;' + kind + '&quot;)">Save</button></div></div>';
+}
+function saveReward(kind) {
+  var amount = $('ra_' + kind).value.trim();
+  if (!amount) { toast('Enter the reward amount'); return; }
+  var data = { kind: kind, amount: amount, on: $('ro_' + kind).checked };
+  if ($('rm_' + kind)) data.minutes = $('rm_' + kind).value.trim();
+  api('save_reward', data).then(function () { toast(data.on ? 'Reward active' : 'Reward off'); go('rewards'); })
+    .catch(function (e) { toast(e.message); });
+}
+function rewardTable() {
+  var q = $('rq').value.trim().toLowerCase();
+  var rows = RLIST.filter(function (p) {
+    return !q || String(p.shortId).indexOf(q) >= 0 || String(p.name).toLowerCase().indexOf(q) >= 0;
+  });
+  if (!rows.length) { $('rtbl').innerHTML = '<div class="empty">No users found</div>'; return; }
+  var h = '';
+  rows.forEach(function (p) {
+    var id = esc(p.shortId);
+    h += '<div class="rank"><div class="av" style="width:32px;height:32px;font-size:12px">' + initials(p.name) + '</div>' +
+      '<div class="who"><div>' + esc(p.name) + roleTags(p) + '</div><small>ID ' + id + ' &middot; ' + (p.rewardBlocked ? 'Reward off' : 'Reward on') + '</small></div>' +
+      '<label class="sw"><input type="checkbox"' + (p.rewardBlocked ? '' : ' checked') + ' onchange="rewardBlock(&quot;' + id + '&quot;,this)"><span></span></label></div>';
+  });
+  $('rtbl').innerHTML = h;
+}
+function rewardBlock(shortId, el) {
+  var allow = el.checked;
+  api('set_reward_block', { shortId: shortId, on: !allow }).then(function () {
+    RLIST.forEach(function (p) { if (String(p.shortId) === shortId) p.rewardBlocked = !allow; });
+    rewardTable();
+    toast(allow ? 'Reward on for ID ' + shortId : 'Reward off for ID ' + shortId);
+  }).catch(function (e) { el.checked = !allow; toast(e.message); });
+}
+function pTx() {
+  return api('tx').then(function (d) {
+    var h = '<div class="card"><h2>Coin history</h2><div class="sub">Last 100 coin movements</div>';
+    if (!d.tx.length) h += '<div class="empty">No transactions found</div>';
+    else {
+      h += '<div class="wrap"><table class="tbl"><tr><th>Type</th><th>From</th><th>To</th><th>Coins</th><th>Date</th></tr>';
+      d.tx.forEach(function (t) {
+        var neg = t.type === 'admin_remove' || t.type === 'store_buy';
+        var col = neg ? '#d64545' : '#1d9e75';
+        h += '<tr><td>' + esc(TX_NAMES[t.type] || t.type) + '</td><td>' + esc(t.from) + '</td><td>' + esc(t.to) + '</td>' +
+          '<td style="color:' + col + ';font-weight:600">' + (neg ? '-' : '+') + fmt(t.amount) + '</td><td>' + esc(when(t.ts)) + '</td></tr>';
+      });
+      h += '</table></div>';
+    }
+    $('main').innerHTML = h + '</div>';
+  });
+}
+
+// ---------- name shows under any user ID box ----------
+var LOOK_T = null;
+document.addEventListener('input', function (e) {
+  var el = e.target;
+  if (!el || !el.hasAttribute || !el.hasAttribute('data-id')) return;
+  var box = el.nextElementSibling;
+  if (!box || !box.classList || !box.classList.contains('idname')) {
+    box = document.createElement('div');
+    box.className = 'idname';
+    el.parentNode.insertBefore(box, el.nextSibling);
+  }
+  var v = el.value.trim();
+  clearTimeout(LOOK_T);
+  if (!/^[0-9]{3,12}$/.test(v)) { box.textContent = ''; return; }
+  box.style.color = '#8a8aa0'; box.textContent = 'Checking...';
+  LOOK_T = setTimeout(function () {
+    api('lookup', { shortId: v }).then(function (d) {
+      if (el.value.trim() !== v) return;
+      if (d.found) { box.style.color = '#0d7a62'; box.textContent = '\u2713 ' + d.name; }
+      else { box.style.color = '#c0392b'; box.textContent = 'No user with this ID'; }
+    }).catch(function () { box.textContent = ''; });
+  }, 400);
+});
+
+// ---------- team logins (owner) ----------
+var TEAM = [];
+var PERM_LIST = [['users', 'Users and ban'], ['agencies', 'Agencies'], ['traders', 'Coin traders'], ['coins', 'Add coins'],
+  ['tx', 'Transactions'], ['rewards', 'Rewards'], ['store', 'Store'], ['salary', 'Salary']];
+function permBoxes(prefix, perms) {
+  return '<div style="display:grid;grid-template-columns:1fr 1fr;gap:4px 10px;margin-top:6px">' + PERM_LIST.map(function (p) {
+    return '<label style="display:flex;align-items:center;gap:8px;font-size:13px;margin:0;color:#2b2b3a"><input type="checkbox" id="' + prefix + p[0] + '" style="width:16px;height:16px"' + (perms && perms[p[0]] ? ' checked' : '') + '>' + p[1] + '</label>';
+  }).join('') + '</div>';
+}
+function readPerms(prefix) {
+  var o = {};
+  PERM_LIST.forEach(function (p) { if ($(prefix + p[0]) && $(prefix + p[0]).checked) o[p[0]] = true; });
+  return o;
+}
+function pTeam() {
+  return api('staff_list').then(function (d) {
+    TEAM = d.staff || [];
+    var h = '<div class="card"><h2>Create sub admin</h2><div class="sub">Sub admin logs in with Gmail and password and sees only what you tick</div><div class="form">' +
+      '<label>User ID</label><input id="sa_id" data-id="1" inputmode="numeric" placeholder="10003">' +
+      '<label>Name</label><input id="sa_name" placeholder="Rahim">' +
+      '<label>Gmail</label><input id="sa_em" type="email" placeholder="rahim@gmail.com">' +
+      '<label>Phone</label><input id="sa_ph" inputmode="tel" placeholder="01XXXXXXXXX">' +
+      '<label>Password (at least 6 letters)</label><input id="sa_pw" placeholder="Password">' +
+      '<label>Permissions</label>' + permBoxes('sa_p_', {}) + '</div>' +
+      '<button class="btn" style="width:100%;margin-top:14px" onclick="createSub()">Create sub admin</button></div>';
+    var roles = { subadmin: ['Sub Admin', 'p'], agency: ['Agency', ''], reseller: ['Reseller', 'o'] };
+    h += '<div class="card"><h2>All team logins<span class="badge" style="background:#eeedfe;color:#4a3fb0">' + TEAM.length + '</span></h2><div class="sub">Agencies and resellers are created in their own pages</div>';
+    if (!TEAM.length) h += '<div class="empty">No team logins yet</div>';
+    TEAM.forEach(function (t, i) {
+      var r = roles[t.role] || [t.role, ''];
+      h += '<div style="border:1px solid #ececf3;border-radius:12px;padding:10px;margin-bottom:8px">' +
+        '<div style="display:flex;align-items:center;gap:8px"><div class="av" style="width:34px;height:34px;font-size:12px">' + initials(t.name) + '</div>' +
+        '<div class="who"><div>' + esc(t.name) + '<span class="tag ' + r[1] + '">' + r[0] + (t.agencyCode ? ' ' + esc(t.agencyCode) : '') + '</span></div>' +
+        '<small>' + esc(t.email) + (t.phone ? ' &middot; ' + esc(t.phone) : '') + (t.shortId ? ' &middot; ID ' + esc(t.shortId) : '') + (t.username ? ' &middot; @' + esc(t.username) : '') + '</small></div></div>' +
+        (t.role === 'subadmin' ? permBoxes('tp' + i + '_', t.perms) : '') +
+        '<div class="acts" style="margin-top:8px;flex-wrap:wrap">' +
+        (t.role === 'subadmin' ? '<button class="btn sm" onclick="savePerms(' + i + ')">Save permissions</button>' : '') +
+        '<button class="btn l sm" onclick="newPass(' + i + ')">Change password</button>' +
+        '<button class="btn r sm" onclick="removeLogin(' + i + ')">Remove login</button></div></div>';
+    });
+    $('main').innerHTML = h + '</div>';
+  });
+}
+function createSub() {
+  var b = { shortId: $('sa_id').value.trim(), name: $('sa_name').value.trim(), email: $('sa_em').value.trim(),
+    phone: $('sa_ph').value.trim(), password: $('sa_pw').value, perms: readPerms('sa_p_') };
+  if (!b.shortId) { toast('Enter the user ID'); return; }
+  if (!b.name) { toast('Enter the name'); return; }
+  if (!b.email) { toast('Enter the Gmail'); return; }
+  if (b.password.length < 6) { toast('Password must be at least 6 characters'); return; }
+  api('create_subadmin', b).then(function () { toast('Sub admin created'); go('team'); }).catch(function (e) { toast(e.message); });
+}
+function savePerms(i) {
+  api('staff_update', { key: TEAM[i].key, perms: readPerms('tp' + i + '_') }).then(function () { toast('Permissions saved'); })
+    .catch(function (e) { toast(e.message); });
+}
+function newPass(i) {
+  ask('New password for ' + TEAM[i].email, 'At least 6 characters', function (v) {
+    api('staff_update', { key: TEAM[i].key, password: v }).then(function () { toast('Password changed'); })
+      .catch(function (e) { toast(e.message); });
+  });
+}
+function removeLogin(i) {
+  ask('Remove the login of ' + TEAM[i].email + '?', '', function () {
+    api('staff_remove', { key: TEAM[i].key }).then(function () { toast('Login removed'); go('team'); })
+      .catch(function (e) { toast(e.message); });
+  });
+}
+
+// ---------- agency dashboard ----------
+function hrs(min) { var h = Math.floor(min / 60), m = min % 60; return h + 'h ' + (m < 10 ? '0' : '') + m + 'm'; }
+function pMyAgency() {
+  return api('agency_me').then(function (d) {
+    var h = '<div class="card"><h2>&#127970; ' + esc(d.name) + '</h2><div class="sub">Code ' + esc(d.agencyCode) + ' &middot; ' + esc(d.month) + '</div><div class="stats">' +
+      '<div class="stat" style="background:#f1efff"><div class="ico" style="background:linear-gradient(135deg,#7b6cf6,#5b4fcf)">&#127908;</div><div><b>' + d.hosts.length + '</b><span>Hosts</span></div></div>' +
+      '<div class="stat" style="background:#fffbe6"><div class="ico" style="background:linear-gradient(135deg,#facc15,#d4a00a)">&#128142;</div><div><b>' + fmt(d.total) + '</b><span>Gifts this month</span></div></div>' +
+      '<div class="stat" style="background:#fff0f3"><div class="ico" style="background:linear-gradient(135deg,#ff7a9c,#e53950)">&#128308;</div><div><b>' + d.hosts.filter(function (x) { return x.live; }).length + '</b><span>Live now</span></div></div>' +
+      '<div class="stat" style="background:#f7efff"><div class="ico" style="background:linear-gradient(135deg,#c084fc,#9333ea)">&#128221;</div><div><b>' + d.requests.length + '</b><span>Host requests</span></div></div>' +
+      '</div></div>';
+    AG_REQ = d.requests;
+    h += '<div class="card"><h2>Approve host by ID</h2><div class="sub">The host sends a request from the app with your agency code ' + esc(d.agencyCode) + '</div>' +
+      '<div class="form"><input id="ap_id" data-id="1" inputmode="numeric" placeholder="User ID"></div>' +
+      '<button class="btn g" style="width:100%;margin-top:10px" onclick="approveById()">Approve</button></div>';
+    if (d.requests.length) {
+      h += '<div class="card"><h2>Host requests</h2><div style="height:8px"></div>';
+      d.requests.forEach(function (r) {
+        h += '<div class="rank"><div class="av" style="width:32px;height:32px;font-size:12px">' + initials(r.name) + '</div><div class="who"><div>' + esc(r.name) + '</div><small>ID ' + esc(r.shortId) + ' &middot; ' + esc(r.type) + '</small></div>' +
+          '<div class="acts"><button class="btn g sm" onclick="decide(&quot;' + esc(r.uid) + '&quot;,true)">Accept</button><button class="btn r sm" onclick="decide(&quot;' + esc(r.uid) + '&quot;,false)">Reject</button></div></div>';
+      });
+      h += '</div>';
+    }
+    h += '<div class="card"><h2>My hosts</h2><div class="sub">Gift target, live days and live hours this month</div>';
+    if (!d.hosts.length) h += '<div class="empty">No hosts yet</div>';
+    d.hosts.forEach(function (x) {
+      var pct = x.target ? Math.min(100, Math.round(x.gifts * 100 / x.target)) : 0;
+      var col = pct >= 100 ? '#1d9e75' : '#f0a020';
+      h += '<div class="rank" style="align-items:flex-start"><div class="av">' + initials(x.name) + '</div><div class="who" style="white-space:normal">' +
+        '<div>' + esc(x.name) + ' <small>ID ' + esc(x.shortId) + '</small>' + (x.live ? '<span class="tag r">LIVE</span>' : '') + '</div>' +
+        '<div style="height:7px;border-radius:4px;background:#ececf3;margin:6px 0;overflow:hidden"><div style="height:100%;width:' + pct + '%;background:' + col + '"></div></div>' +
+        '<small>&#128142; ' + fmt(x.gifts) + (x.target ? ' / ' + fmt(x.target) : '') + ' &middot; ' + x.days + ' days &middot; ' + hrs(x.minutes) + (x.salary ? ' &middot; Salary &#129689; ' + fmt(x.salary) : '') + '</small></div></div>';
+    });
+    $('main').innerHTML = h + '</div>';
+  });
+}
+var AG_REQ = [];
+function approveById() {
+  var id = $('ap_id').value.trim();
+  if (!id) { toast('Enter the user ID'); return; }
+  var r = AG_REQ.filter(function (x) { return String(x.shortId) === id; })[0];
+  if (!r) { toast('No host request from this ID'); return; }
+  decide(r.uid, true);
+}
+function decide(uid, accept) {
+  api('agency_decide', { hostUid: uid, accept: accept }).then(function () { toast(accept ? 'Host accepted' : 'Request rejected'); go('myagency'); })
+    .catch(function (e) { toast(e.message); });
+}
+
+// ---------- reseller dashboard ----------
+function pMyCoins() {
+  return api('reseller_me').then(function (d) {
+    var h = '<div class="card"><div style="display:flex;align-items:center;gap:10px"><div class="av">' + initials(d.me.name) + '</div>' +
+      '<div class="who"><div>' + esc(d.me.name) + '</div><small>Reseller &middot; ID ' + esc(d.me.shortId) + '</small></div>' +
+      '<div style="text-align:right"><div style="font-size:22px;font-weight:700;color:#d18a00">' + fmt(d.me.coins) + '</div><small style="color:#8a8aa0">My coins</small></div></div></div>';
+    if (!d.isReseller) h += '<div class="card empty">Your reseller access is off. Contact the owner.</div>';
+    h += '<div class="card"><h2>Send coins</h2><div class="form">' +
+      '<label>User ID</label><input id="rs_id" data-id="1" inputmode="numeric" placeholder="10015">' +
+      '<label>Coins</label><input id="rs_amt" inputmode="numeric" placeholder="5000"></div>' +
+      '<button class="btn g" style="width:100%;margin-top:12px" onclick="resSend()">Send</button></div>';
+    h += '<div class="card"><h2>History</h2><div style="height:6px"></div>';
+    if (!d.tx.length) h += '<div class="empty">No history yet</div>';
+    d.tx.forEach(function (t) {
+      h += '<div style="display:flex;justify-content:space-between;align-items:center;padding:9px 0;border-bottom:1px solid #f2f2f6;font-size:13px">' +
+        '<div>' + (t.out ? 'To ' : 'From ') + esc(t.other || '') + ' &middot; ' + esc(t.otherName) + '<br><small style="color:#8a8aa0">' + esc(when(t.ts)) + '</small></div>' +
+        '<b style="color:' + (t.out || t.type === 'admin_remove' ? '#d64545' : '#1d9e75') + '">' + (t.out || t.type === 'admin_remove' ? '-' : '+') + fmt(t.amount) + '</b></div>';
+    });
+    $('main').innerHTML = h + '</div>';
+  });
+}
+function resSend() {
+  var id = $('rs_id').value.trim(), amt = parseInt($('rs_amt').value, 10);
+  if (!id) { toast('Enter the user ID'); return; }
+  if (!(amt > 0)) { toast('Enter the coins'); return; }
+  ask('Send ' + fmt(amt) + ' coins to ID ' + id + '?', '', function () {
+    api('reseller_send', { shortId: id, amount: amt }).then(function () { toast('Coins sent'); go('mycoins'); })
+      .catch(function (e) { toast(e.message); });
+  });
+}
+
+if (AUTH) {
+  startSession(false);
+} else {
+  showLogin();
+}
+</script>
+</body>
+</html>`;
