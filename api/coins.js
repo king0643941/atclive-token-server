@@ -81,14 +81,18 @@ function cleanName(value) {
 //
 // agencies/<code>          = { owner: uid, name, ts }     code = 20001, 20002 ...
 // agencyOf/<uid>           = code                          (the agency this user runs)
-// hosts/<uid>              = { agency: code | 'owner', ts }  (approved hosts)
+// hosts/<uid>              = { agency: code | 'owner', type: 'video'|'audio'|'both', ts }
 // agency_hosts/<code>/<uid> = true
-// host_requests/<code>/<uid> = { name, shortId, ts }
+// host_requests/<code>/<uid> = { name, shortId, type, ts }
 // host_pending/<uid>       = code                          (request waiting)
 
 // month key in Bangladesh time (UTC+6), same as the app: "2026-11"
 function monthKey() {
   return new Date(Date.now() + 6 * 3600 * 1000).toISOString().slice(0, 7);
+}
+
+function cleanType(value) {
+  return value === 'audio' ? 'audio' : value === 'both' ? 'both' : 'video';
 }
 
 function isAdmin(body) {
@@ -116,15 +120,17 @@ async function hostingStatus(uid) {
   const h = host.val();
   return {
     isHost: !!h,
+    hostType: h ? (h.type || 'both') : '',
     hostAgency: h && h.agency ? String(h.agency) : '',
     agencyCode: agencyCode.val() ? String(agencyCode.val()) : '',
     pendingAgency: pending.val() ? String(pending.val()) : '',
   };
 }
 
-async function makeHost(hostUid, code) {
+async function makeHost(hostUid, code, type) {
   await db.ref('hosts/' + hostUid).set({
     agency: code,
+    type: type || 'both',
     ts: admin.database.ServerValue.TIMESTAMP,
   });
   if (code !== 'owner') {
@@ -203,7 +209,7 @@ module.exports = async (req, res) => {
         if (body.on === false || body.on === 'false') {
           await removeHost(hostUid);
         } else {
-          await makeHost(hostUid, 'owner');
+          await makeHost(hostUid, 'owner', 'both');
           await db.ref('host_pending/' + hostUid).remove();
         }
         return res.status(200).json({ ok: true });
@@ -313,6 +319,7 @@ module.exports = async (req, res) => {
       await db.ref('host_requests/' + code + '/' + uid).set({
         name: cleanName(body.name),
         shortId: wallet.shortId,
+        type: cleanType(body.hostType),
         ts: admin.database.ServerValue.TIMESTAMP,
       });
       await db.ref('host_pending/' + uid).set(code);
@@ -339,23 +346,27 @@ module.exports = async (req, res) => {
         uid: k,
         name: reqs[k].name || 'Guest',
         shortId: reqs[k].shortId || '',
+        type: reqs[k].type || 'video',
         ts: reqs[k].ts || 0,
       })).sort((a, b) => a.ts - b.ts);
 
       const hostIds = Object.keys((await db.ref('agency_hosts/' + code).once('value')).val() || {});
       const hosts = await Promise.all(hostIds.map(async (h) => {
-        const [score, liveSnap, shortSnap, name] = await Promise.all([
+        const [score, liveSnap, shortSnap, name, hostSnap] = await Promise.all([
           db.ref('host_score/' + h).once('value'),
           db.ref('live_hosts/' + h).once('value'),
           db.ref('wallets/' + h + '/shortId').once('value'),
           userName(h),
+          db.ref('hosts/' + h).once('value'),
         ]);
         const s = score.val() || {};
+        const hv = hostSnap.val() || {};
         return {
           uid: h,
           name,
           shortId: shortSnap.val() || '',
           live: liveSnap.exists(),
+          type: hv.type || 'both',
           monthIncome: s.month === month && typeof s.monthScore === 'number' ? s.monthScore : 0,
         };
       }));
@@ -380,12 +391,13 @@ module.exports = async (req, res) => {
       const reqSnap = await db.ref('host_requests/' + code + '/' + hostUid).once('value');
       if (!hostUid || !reqSnap.exists()) return res.status(404).json({ error: 'request not found' });
 
+      const reqType = cleanType((reqSnap.val() || {}).type);
       await db.ref('host_requests/' + code + '/' + hostUid).remove();
       await db.ref('host_pending/' + hostUid).remove();
       const accept = body.accept === true || body.accept === 'true';
       if (accept) {
         await removeHost(hostUid);
-        await makeHost(hostUid, code);
+        await makeHost(hostUid, code, reqType);
       }
       return res.status(200).json({ ok: true, accepted: accept });
     }
