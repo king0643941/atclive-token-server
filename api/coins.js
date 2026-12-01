@@ -447,9 +447,15 @@ module.exports = async (req, res) => {
       if (!hostId || hostId === uid) {
         return res.status(400).json({ error: 'bad host' });
       }
-      const live = await db.ref('live_hosts/' + hostId).once('value');
+      // roomId = the live room (video host or audio room owner); the gift can go to
+      // the room host or to anyone sitting in that room
+      const roomId = typeof body.roomId === 'string' && body.roomId ? body.roomId : hostId;
+      const live = await db.ref('live_hosts/' + roomId).once('value');
       if (!live.exists()) {
         return res.status(400).json({ error: 'host not live' });
+      }
+      if (!(await db.ref('wallets/' + hostId).once('value')).exists()) {
+        return res.status(400).json({ error: 'bad host' });
       }
       if (!(await takeCoins(uid, gift.price))) {
         return res.status(402).json({ error: 'not enough coins' });
@@ -463,11 +469,13 @@ module.exports = async (req, res) => {
       await db
         .ref('wallets/' + hostId + '/earned')
         .transaction((cur) => (typeof cur === 'number' ? cur : 0) + gift.price);
-      await db.ref('live_gifts/' + hostId).push({
-        name: cleanName(body.name),
-        gift: gift.label,
-        ts: admin.database.ServerValue.TIMESTAMP,
-      });
+      if (roomId === hostId) {
+        await db.ref('live_gifts/' + hostId).push({
+          name: cleanName(body.name),
+          gift: gift.label,
+          ts: admin.database.ServerValue.TIMESTAMP,
+        });
+      }
       const coins = (await db.ref('wallets/' + uid + '/coins').once('value')).val() || 0;
       return res.status(200).json({ ok: true, coins });
     }
