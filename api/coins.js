@@ -652,7 +652,11 @@ module.exports = async (req, res) => {
         return res.status(400).json({ error: 'not long enough', minutesLeft: left });
       }
       if (!(await claimToday(uid, audio ? 'live_audio' : 'live'))) return res.status(409).json({ error: 'already claimed' });
-      await addCoins(uid, amount);
+      // live reward is host income (like received gifts), not spendable coins
+      await db.ref('salary_gifts/' + monthKey() + '/' + uid)
+        .transaction((cur) => (typeof cur === 'number' ? cur : 0) + amount);
+      await db.ref('wallets/' + uid + '/earned')
+        .transaction((cur) => (typeof cur === 'number' ? cur : 0) + amount);
       await db.ref('txlog').push({
         type: audio ? 'reward_live_audio' : 'reward_live', to: uid, amount,
         ts: admin.database.ServerValue.TIMESTAMP,
