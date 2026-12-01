@@ -225,6 +225,7 @@ async function rewardInfo(uid) {
   const cfg = cfgSnap.val() || {};
   const d = cfg.daily || {};
   const l = cfg.live || {};
+  const au = cfg.audio || {};
   const claims = claimSnap.val() || {};
   const blocked = blockSnap.val() === true;
   const today = dayKey();
@@ -237,6 +238,10 @@ async function rewardInfo(uid) {
     liveRewardAmount: typeof l.amount === 'number' ? l.amount : 0,
     liveRewardMinutes: typeof l.minutes === 'number' ? l.minutes : 60,
     liveRewardClaimed: claims.live === today,
+    audioRewardOn: au.on === true && !blocked,
+    audioRewardAmount: typeof au.amount === 'number' ? au.amount : 0,
+    audioRewardMinutes: typeof au.minutes === 'number' ? au.minutes : 60,
+    audioRewardClaimed: claims.live_audio === today,
   };
 }
 
@@ -581,20 +586,22 @@ module.exports = async (req, res) => {
         : type === 'audio' ? access.canAudioLive
           : access.canVideoLive || access.canAudioLive;
       if (!ok) return res.status(403).json({ error: 'live closed' });
-      await db.ref('reward_live/' + uid).set({ start: admin.database.ServerValue.TIMESTAMP });
+      await db.ref('reward_live/' + uid).set({ start: admin.database.ServerValue.TIMESTAMP, type: type || 'video' });
       await db.ref('live_stats/' + monthKey() + '/' + uid + '/days/' + dayKey()).set(true);
       return res.status(200).json({ ok: true });
     }
 
     // host: tell the server my live ended (adds live minutes for this month)
     if (body.action === 'live_end') {
-      const start = (await db.ref('reward_live/' + uid + '/start').once('value')).val();
+      const run = (await db.ref('reward_live/' + uid).once('value')).val() || {};
+      const start = run.start;
+      const dayNode = run.type === 'audio' ? 'live_day_audio/' : 'live_day/';
       let minutes = 0;
       if (typeof start === 'number') {
         minutes = Math.max(0, Math.min(24 * 60, Math.round((Date.now() - start) / 60000)));
         await db.ref('live_stats/' + monthKey() + '/' + uid + '/minutes')
           .transaction((cur) => (typeof cur === 'number' ? cur : 0) + minutes);
-        await db.ref('live_day/' + uid + '/' + dayKey())
+        await db.ref(dayNode + uid + '/' + dayKey())
           .transaction((cur) => (typeof cur === 'number' ? cur : 0) + minutes);
         await db.ref('reward_live/' + uid).remove();
       }
@@ -620,32 +627,38 @@ module.exports = async (req, res) => {
     }
 
     // host: claim the live reward after live long enough today
+    // video and audio rewards are separate: own switch, amount, minutes and daily claim
     if (body.action === 'live_reward') {
+      const audio = body.liveType === 'audio';
       const info = await rewardInfo(uid);
-      if (!info.liveRewardOn || info.liveRewardAmount <= 0) return res.status(400).json({ error: 'reward off' });
+      const on = audio ? info.audioRewardOn : info.liveRewardOn;
+      const amount = audio ? info.audioRewardAmount : info.liveRewardAmount;
+      const need = audio ? info.audioRewardMinutes : info.liveRewardMinutes;
+      if (!on || amount <= 0) return res.status(400).json({ error: 'reward off' });
       if (!(await db.ref('hosts/' + uid).once('value')).exists()) return res.status(403).json({ error: 'not a host' });
       if (!(await db.ref('live_hosts/' + uid).once('value')).exists()) return res.status(400).json({ error: 'not live' });
-      // all of today's lives add up: finished ones + the one running now
-      const [startSnap, daySnap] = await Promise.all([
-        db.ref('reward_live/' + uid + '/start').once('value'),
-        db.ref('live_day/' + uid + '/' + dayKey()).once('value'),
+      // today's lives of the same type add up: finished ones + the one running now
+      const [runSnap, daySnap] = await Promise.all([
+        db.ref('reward_live/' + uid).once('value'),
+        db.ref((audio ? 'live_day_audio/' : 'live_day/') + uid + '/' + dayKey()).once('value'),
       ]);
-      const start = startSnap.val();
+      const run = runSnap.val() || {};
+      const sameType = (run.type === 'audio') === audio;
       const doneMin = typeof daySnap.val() === 'number' ? daySnap.val() : 0;
-      const nowMin = typeof start === 'number' ? Math.max(0, (Date.now() - start) / 60000) : 0;
+      const nowMin = sameType && typeof run.start === 'number' ? Math.max(0, (Date.now() - run.start) / 60000) : 0;
       const total = doneMin + nowMin;
-      if (total < info.liveRewardMinutes) {
-        const left = Math.max(1, Math.ceil(info.liveRewardMinutes - total));
+      if (total < need) {
+        const left = Math.max(1, Math.ceil(need - total));
         return res.status(400).json({ error: 'not long enough', minutesLeft: left });
       }
-      if (!(await claimToday(uid, 'live'))) return res.status(409).json({ error: 'already claimed' });
-      await addCoins(uid, info.liveRewardAmount);
+      if (!(await claimToday(uid, audio ? 'live_audio' : 'live'))) return res.status(409).json({ error: 'already claimed' });
+      await addCoins(uid, amount);
       await db.ref('txlog').push({
-        type: 'reward_live', to: uid, amount: info.liveRewardAmount,
+        type: audio ? 'reward_live_audio' : 'reward_live', to: uid, amount,
         ts: admin.database.ServerValue.TIMESTAMP,
       });
       const coins = (await db.ref('wallets/' + uid + '/coins').once('value')).val() || 0;
-      return res.status(200).json({ ok: true, amount: info.liveRewardAmount, coins });
+      return res.status(200).json({ ok: true, amount, coins });
     }
 
     // host: apply to an agency with its agency ID

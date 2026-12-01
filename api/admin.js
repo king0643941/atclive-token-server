@@ -632,17 +632,17 @@ async function handle(body, who) {
     const raw = (await db.ref('txlog').limitToLast(500).once('value')).val() || {};
     Object.keys(raw).forEach((k) => {
       const t = raw[k] || {};
-      if (t.type === 'reward_daily' || t.type === 'reward_live') paid += num(t.amount);
+      if (t.type === 'reward_daily' || t.type === 'reward_live' || t.type === 'reward_live_audio') paid += num(t.amount);
     });
     return { ok: true, config: cfg, users: list, paid };
   }
 
   if (a === 'save_reward') {
-    const kind = body.kind === 'live' ? 'live' : 'daily';
+    const kind = body.kind === 'live' ? 'live' : body.kind === 'audio' ? 'audio' : 'daily';
     const amount = parseInt(body.amount, 10);
     if (!(amount >= 0 && amount <= 100000000)) return { status: 400, error: 'Bad amount' };
     const data = { on: body.on === true, amount };
-    if (kind === 'live') {
+    if (kind === 'live' || kind === 'audio') {
       const minutes = parseInt(body.minutes, 10);
       if (!(minutes >= 1 && minutes <= 1440)) return { status: 400, error: 'Bad minutes' };
       data.minutes = minutes;
@@ -1465,7 +1465,7 @@ function ecSave(fixed) {
 function coinAct() {}
 function checkBalance() {}
 var TX_NAMES = { transfer: 'Trader transfer', admin_add: 'Owner added', admin_remove: 'Owner removed',
-  reward_daily: 'Daily check-in reward', reward_live: 'Host live reward', salary: 'Salary',
+  reward_daily: 'Daily check-in reward', reward_live: 'Video live reward', reward_live_audio: 'Audio live reward', salary: 'Salary',
   store_buy: 'Store purchase', store_gift: 'Store item given free' };
 
 // ---------- store ----------
@@ -1708,7 +1708,7 @@ function paySalary(shortId, amount) {
 var RLIST = [];
 function pRewards() {
   return api('rewards').then(function (d) {
-    var c = d.config || {}, dl = c.daily || {}, lv = c.live || {};
+    var c = d.config || {}, dl = c.daily || {}, lv = c.live || {}, au = c.audio || {};
     RLIST = d.users || [];
     var blocked = RLIST.filter(function (p) { return p.rewardBlocked; }).length;
     var h = '<div class="card"><div class="stats">' +
@@ -1716,7 +1716,8 @@ function pRewards() {
       '<div class="stat" style="background:#fde8e8"><div class="ico" style="background:linear-gradient(135deg,#f87171,#c0392b)">&#128683;</div><div><b>' + blocked + '</b><span>IDs with reward off</span></div></div>' +
       '</div></div>';
     h += rewardCard('daily', '&#128197; Daily Check-in', 'User opens the app once a day and gets coins', dl, false);
-    h += rewardCard('live', '&#127908; Host Live Reward', 'Host gets coins once a day when all lives of the day (video and audio) add up to the time below', lv, true);
+    h += rewardCard('live', '&#127909; Video Live Reward', 'Host gets coins once a day when the video lives of the day add up to the time below', lv, true);
+    h += rewardCard('audio', '&#127908; Audio Live Reward', 'Host gets coins once a day when the audio lives of the day add up to the time below', au, true);
     h += '<div class="card"><h2>Reward per ID</h2><div class="sub">Turn the switch off for any ID that should not get rewards (fake or test IDs)</div>' +
       '<div class="bar"><input id="rq" placeholder="Search by ID or name"></div><div id="rtbl"></div></div>';
     $('main').innerHTML = h;
