@@ -145,6 +145,7 @@ const PERMS = ['users', 'agencies', 'traders', 'coins', 'tx', 'rewards', 'store'
 const PERM_OF = {
   users: 'users', live: 'users', hosts: 'users', balance: 'users', set_ban: 'users',
   set_device_ban: 'users', devices: 'users', set_host: 'users',
+  live_control: 'users', live_config_save: 'users', set_live_perm: 'users',
   agencies: 'agencies', agency_hosts: 'agencies', make_agency: 'agencies', remove_agency: 'agencies',
   create_agency_full: 'agencies',
   traders: 'traders', set_reseller: 'traders', create_reseller_full: 'traders',
@@ -538,6 +539,28 @@ async function handle(body, who) {
     return { ok: true };
   }
 
+  // ----- live control: audio / video switches + video permission per ID -----
+  if (a === 'live_control') {
+    const [cfg, perms, all] = await Promise.all([val('live_config'), val('live_perms'), loadAll()]);
+    const c = cfg || {};
+    const list = Object.keys(perms || {}).filter((u) => perms[u] === true).map((u) => person(all, u));
+    return { ok: true, audio: c.audio !== false, video: c.video !== false, users: list };
+  }
+
+  if (a === 'live_config_save') {
+    const kind = body.kind === 'video' ? 'video' : 'audio';
+    await db.ref('live_config/' + kind).set(body.on === true);
+    return { ok: true };
+  }
+
+  if (a === 'set_live_perm') {
+    const uid = await uidFromShortId(body.shortId);
+    if (!uid) return { status: 404, error: 'User not found' };
+    if (body.on) await db.ref('live_perms/' + uid).set(true);
+    else await db.ref('live_perms/' + uid).remove();
+    return { ok: true };
+  }
+
   if (a === 'set_ban') {
     const uid = await uidFromShortId(body.shortId);
     if (!uid) return { status: 404, error: 'User not found' };
@@ -914,7 +937,7 @@ var OPEN_GROUP = 'users';
 var MENU_ALL = [
   { id: 'dashboard', label: 'Dashboard', icon: '&#9638;' },
   { id: 'users', label: 'User Management', items: [
-    ['users', 'Users', 'users'], ['live', 'Live', 'users'], ['hosts', 'Hosts', 'users'], ['agencies', 'Agencies', 'agencies'], ['traders', 'Coin Traders', 'traders']
+    ['users', 'Users', 'users'], ['live', 'Live', 'users'], ['livecontrol', 'Live Control', 'users'], ['hosts', 'Hosts', 'users'], ['agencies', 'Agencies', 'agencies'], ['traders', 'Coin Traders', 'traders']
   ] },
   { id: 'engage', label: 'Engagement', items: [['rewards', 'Rewards', 'rewards'], ['store', 'Store', 'store']] },
   { id: 'finance', label: 'Finance', items: [['coins', 'Add Coins', 'coins'], ['tx', 'Transactions', 'tx'], ['plans', 'Salary Plan', 'salary'], ['salary', 'Salary Summary', 'salary']] },
@@ -923,7 +946,7 @@ var MENU_ALL = [
 var MENU = MENU_ALL;
 var TITLES = { dashboard: 'Dashboard', users: 'Users', live: 'Live', hosts: 'Hosts', agencies: 'Agencies',
   traders: 'Coin Traders', rewards: 'Rewards', store: 'Store', plans: 'Salary Plan', salary: 'Salary Summary', coins: 'Add Coins', tx: 'Transactions',
-  team: 'Team Logins', myagency: 'My Agency', mycoins: 'My Coins' };
+  team: 'Team Logins', myagency: 'My Agency', mycoins: 'My Coins', livecontrol: 'Live Control' };
 function buildMenu() {
   if (ME.role === 'agency') { MENU = [{ id: 'myagency', label: 'My Agency', icon: '&#127970;' }, { id: 'logout', label: 'Logout', icon: '&#10162;' }]; return 'myagency'; }
   if (ME.role === 'reseller') { MENU = [{ id: 'mycoins', label: 'My Coins', icon: '&#129689;' }, { id: 'logout', label: 'Logout', icon: '&#10162;' }]; return 'mycoins'; }
@@ -1060,7 +1083,7 @@ function go(page) {
   $('main').innerHTML = '<div class="load">Loading...</div>';
   var f = { dashboard: pDashboard, users: pUsers, live: pLive, hosts: pHosts, agencies: pAgencies,
     traders: pTraders, rewards: pRewards, store: pStore, plans: pPlans, salary: pSalary, coins: pCoins, tx: pTx,
-    team: pTeam, myagency: pMyAgency, mycoins: pMyCoins }[page];
+    team: pTeam, myagency: pMyAgency, mycoins: pMyCoins, livecontrol: pLiveControl }[page];
   if (!f) { $('main').innerHTML = '<div class="card empty">Page not found</div>'; return; }
   f().catch(function (e) { $('main').innerHTML = '<div class="card empty">' + esc(e.message) + '</div>'; });
 }
@@ -1213,6 +1236,47 @@ function pUsers() {
   });
 }
 function pLive() { return peoplePage('live', 'live', 'No one is live right now'); }
+
+// ---------- live control ----------
+function pLiveControl() {
+  return api('live_control').then(function (d) {
+    var sw2 = function (kind, on, title, sub) {
+      return '<div class="rank" style="padding:12px"><div class="ico" style="background:linear-gradient(135deg,' + (kind === 'audio' ? '#c084fc,#9333ea' : '#ff7a9c,#e53950') + ')">' + (kind === 'audio' ? '&#127908;' : '&#127909;') + '</div>' +
+        '<div class="who"><div style="font-weight:600">' + title + ' <span class="pill ' + (on ? 'st-on' : 'st-off') + '">' + (on ? 'ON' : 'OFF') + '</span></div><small>' + sub + '</small></div>' +
+        '<label class="sw"><input type="checkbox"' + (on ? ' checked' : '') + ' onchange="liveSwitch(&quot;' + kind + '&quot;,this)"><span></span></label></div>';
+    };
+    var h = '<div class="card"><h2>Live switches</h2><div class="sub">Turn live on or off for everyone. Works right away, change it any time.</div>' +
+      sw2('audio', d.audio, 'Audio Live', 'Every user can start audio live') +
+      sw2('video', d.video, 'Video Live', 'Hosts and permitted IDs can start video live') + '</div>';
+    h += '<div class="card"><h2>Video live permission</h2><div class="sub">This ID can go video live without being a host</div>' +
+      '<div class="form"><input id="lp_id" data-id="1" inputmode="numeric" placeholder="Type user ID"></div>' +
+      '<button class="btn g" style="width:100%;margin-top:10px" onclick="livePerm($(&quot;lp_id&quot;).value,true)">Give permission</button></div>';
+    h += '<div class="card"><h2>Permitted IDs<span class="badge" style="background:#eeedfe;color:#4a3fb0">' + d.users.length + '</span></h2><div style="height:10px"></div>';
+    if (!d.users.length) h += '<div class="empty">No IDs yet</div>';
+    d.users.forEach(function (p) {
+      h += '<div class="rank"><div class="av" style="width:32px;height:32px;font-size:12px">' + initials(p.name) + '</div>' +
+        '<div class="who"><div>' + esc(p.name) + roleTags(p) + '</div><small>ID ' + esc(p.shortId) + '</small></div>' +
+        '<button class="btn r sm" onclick="livePerm(&quot;' + esc(p.shortId) + '&quot;,false)">Remove</button></div>';
+    });
+    $('main').innerHTML = h + '</div>';
+  });
+}
+function liveSwitch(kind, el) {
+  var on = el.checked;
+  api('live_config_save', { kind: kind, on: on }).then(function () {
+    toast((kind === 'audio' ? 'Audio' : 'Video') + ' live ' + (on ? 'ON' : 'OFF')); go('livecontrol');
+  }).catch(function (e) { el.checked = !on; toast(e.message); });
+}
+function livePerm(shortId, on) {
+  shortId = String(shortId || '').trim();
+  if (!shortId) { toast('Enter a user ID'); return; }
+  var run = function () {
+    api('set_live_perm', { shortId: shortId, on: on }).then(function () {
+      toast(on ? 'Permission given to ID ' + shortId : 'Permission removed'); go('livecontrol');
+    }).catch(function (e) { toast(e.message); });
+  };
+  if (on) run(); else ask('Remove video live permission of ID ' + shortId + '?', '', run);
+}
 function pHosts() {
   var top = '<div class="card"><h2>Make a host directly</h2><div class="sub">Without an agency</div>' +
     '<div class="bar"><input id="hid" data-id="1" placeholder="User ID (e.g. 10002)" inputmode="numeric">' +
