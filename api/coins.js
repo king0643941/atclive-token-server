@@ -178,6 +178,33 @@ async function banState(uid) {
   return { idBanned: b.id === true, liveBanned: b.live === true, deviceBanned: deviceBan };
 }
 
+// ---------- live control ----------
+//
+// live_config = { audio: true|false, video: true|false }   (missing = on)
+// live_perms/<uid> = true      (may go video live without being a host)
+
+async function liveAccess(uid) {
+  const [cfgSnap, permSnap, hostSnap, banSnap] = await Promise.all([
+    db.ref('live_config').once('value'),
+    db.ref('live_perms/' + uid).once('value'),
+    db.ref('hosts/' + uid).once('value'),
+    db.ref('bans/' + uid + '/live').once('value'),
+  ]);
+  const cfg = cfgSnap.val() || {};
+  const audioOn = cfg.audio !== false;
+  const videoOn = cfg.video !== false;
+  const isHost = hostSnap.exists();
+  const videoPermission = permSnap.val() === true;
+  const liveBanned = banSnap.val() === true;
+  return {
+    audioLiveOn: audioOn,
+    videoLiveOn: videoOn,
+    videoPermission,
+    canAudioLive: audioOn && !liveBanned,
+    canVideoLive: videoOn && !liveBanned && (isHost || videoPermission),
+  };
+}
+
 // ---------- rewards ----------
 //
 // rewards/config = { daily: { on, amount }, live: { on, amount, minutes } }
@@ -399,6 +426,7 @@ module.exports = async (req, res) => {
       const store = await myStore(uid);
       return res.status(200).json({
         ok: true, ...wallet, reseller, ...hosting, ...ban, ...(await rewardInfo(uid)),
+        ...(await liveAccess(uid)),
         frame: store.frame, entry: store.entry, vip: store.vip,
         badges: makeBadges(store, hosting, reseller),
         banned: ban.idBanned || ban.deviceBanned,
@@ -538,12 +566,21 @@ module.exports = async (req, res) => {
       return res.status(200).json({ ok: true, amount: info.dailyAmount, coins });
     }
 
-    // host: tell the server my live started (call right after going live)
+    // can I go live right now? (asked every time GO LIVE is tapped)
+    if (body.action === 'live_access') {
+      const hosting = await hostingStatus(uid);
+      return res.status(200).json({ ok: true, ...hosting, liveBanned: ban.liveBanned, ...(await liveAccess(uid)) });
+    }
+
+    // tell the server my live started (call right after going live)
     if (body.action === 'live_start') {
-      if (!(await db.ref('hosts/' + uid).once('value')).exists()) {
-        return res.status(403).json({ error: 'not a host' });
-      }
       if (ban.liveBanned) return res.status(403).json({ error: 'live banned' });
+      const access = await liveAccess(uid);
+      const type = body.liveType === 'video' ? 'video' : body.liveType === 'audio' ? 'audio' : '';
+      const ok = type === 'video' ? access.canVideoLive
+        : type === 'audio' ? access.canAudioLive
+          : access.canVideoLive || access.canAudioLive;
+      if (!ok) return res.status(403).json({ error: 'live closed' });
       await db.ref('reward_live/' + uid).set({ start: admin.database.ServerValue.TIMESTAMP });
       await db.ref('live_stats/' + monthKey() + '/' + uid + '/days/' + dayKey()).set(true);
       return res.status(200).json({ ok: true });
