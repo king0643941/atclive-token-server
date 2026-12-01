@@ -1357,7 +1357,7 @@ function itemPic(it, size) {
   if (it.image) return '<img src="' + esc(it.image) + '" style="width:' + size + 'px;height:' + size + 'px;border-radius:12px;object-fit:cover;flex-shrink:0;background:' + t[1] + '">';
   return '<div class="ico" style="width:' + size + 'px;height:' + size + 'px;background:' + t[1] + ';color:' + t[2] + ';box-shadow:none">' + t[3] + '</div>';
 }
-function isSvga(u) { return /\.svga(\?|$|&)/i.test(String(u || '')); }
+function isSvga(u) { return /\\.svga(\\?|$|&)/i.test(String(u || '')); }
 function typeTag(type) {
   var t = STYPES[type] || STYPES.frame;
   return '<span class="tag" style="background:' + t[1] + ';color:' + t[2] + ';margin-left:0">' + t[0] + '</span>';
@@ -1424,7 +1424,7 @@ function showPrev() {
   var box = $('s_prev'), u = ($('s_img') || {}).value || '';
   if (!box) return;
   box.innerHTML = '';
-  if (!/^https:\/\//.test(u)) { box.style.display = 'none'; return; }
+  if (!/^https:\\/\\//.test(u)) { box.style.display = 'none'; return; }
   box.style.display = 'block';
   if (!isSvga(u)) {
     box.innerHTML = '<img src="' + esc(u) + '" style="width:100%;height:100%;object-fit:contain">';
@@ -1586,7 +1586,7 @@ function pRewards() {
       '<div class="stat" style="background:#fde8e8"><div class="ico" style="background:linear-gradient(135deg,#f87171,#c0392b)">&#128683;</div><div><b>' + blocked + '</b><span>IDs with reward off</span></div></div>' +
       '</div></div>';
     h += rewardCard('daily', '&#128197; Daily Check-in', 'User opens the app once a day and gets coins', dl, false);
-    h += rewardCard('live', '&#127908; Host Live Reward', 'Host gets coins once a day when all of today\'s lives (video and audio) add up to the time below', lv, true);
+    h += rewardCard('live', '&#127908; Host Live Reward', 'Host gets coins once a day when all lives of the day (video and audio) add up to the time below', lv, true);
     h += '<div class="card"><h2>Reward per ID</h2><div class="sub">Turn the switch off for any ID that should not get rewards (fake or test IDs)</div>' +
       '<div class="bar"><input id="rq" placeholder="Search by ID or name"></div><div id="rtbl"></div></div>';
     $('main').innerHTML = h;
