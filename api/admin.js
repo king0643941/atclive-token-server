@@ -151,7 +151,7 @@ const PERM_OF = {
   add_coins: 'coins', tx: 'tx',
   rewards: 'rewards', save_reward: 'rewards', set_reward_block: 'rewards',
   store_items: 'store', store_save: 'store', store_delete: 'store', store_give: 'store',
-  store_take: 'store', user_items: 'store',
+  store_take: 'store', user_items: 'store', upload_asset: 'store',
   salary_plans: 'salary', salary_save: 'salary', salary_summary: 'salary', salary_pay: 'salary',
 };
 const ROLE_ACTIONS = {
@@ -679,6 +679,20 @@ async function handle(body, who) {
     const list = Object.keys(items).map((id) => Object.assign({ id }, items[id]))
       .sort((x, y) => (x.type || '').localeCompare(y.type || '') || num(x.price) - num(y.price));
     return { ok: true, items: list };
+  }
+
+  // a picture or SVGA animation uploaded from the Store page; served at /api/asset?k=<key>
+  if (a === 'upload_asset') {
+    const name = String(body.name || '').toLowerCase();
+    const m = name.match(/\.(svga|png|webp|jpg|jpeg|gif)$/);
+    if (!m) return { status: 400, error: 'Only .svga, .png, .webp, .jpg or .gif files' };
+    const data = typeof body.data === 'string' ? body.data.replace(/^data:[^,]*,/, '') : '';
+    if (!data || !/^[A-Za-z0-9+/=]+$/.test(data)) return { status: 400, error: 'Empty file' };
+    if (data.length > 4000000) return { status: 400, error: 'File is too big (max 3 MB)' };
+    const ext = m[1] === 'jpeg' ? 'jpg' : m[1];
+    const key = db.ref('assets').push().key.replace(/[^A-Za-z0-9_-]/g, '') + '.' + ext;
+    await db.ref('assets/' + key.replace('.', '_')).set({ ext, data, ts: admin.database.ServerValue.TIMESTAMP });
+    return { ok: true, url: 'https://atclive-token-server.vercel.app/api/asset?k=' + key };
   }
 
   if (a === 'store_save') {
@@ -1339,9 +1353,11 @@ var STYPES = { frame: ['Frame', '#fff1dc', '#9a5b00', '&#128081;'], entry: ['Ent
 function itemPic(it, size) {
   var t = STYPES[it.type] || STYPES.frame;
   size = size || 44;
+  if (it.image && isSvga(it.image)) return '<div class="ico" style="width:' + size + 'px;height:' + size + 'px;background:#7b2ff7;color:#fff;box-shadow:none;font-size:11px;font-weight:700">SVGA</div>';
   if (it.image) return '<img src="' + esc(it.image) + '" style="width:' + size + 'px;height:' + size + 'px;border-radius:12px;object-fit:cover;flex-shrink:0;background:' + t[1] + '">';
   return '<div class="ico" style="width:' + size + 'px;height:' + size + 'px;background:' + t[1] + ';color:' + t[2] + ';box-shadow:none">' + t[3] + '</div>';
 }
+function isSvga(u) { return /\.svga(\?|$|&)/i.test(String(u || '')); }
 function typeTag(type) {
   var t = STYPES[type] || STYPES.frame;
   return '<span class="tag" style="background:' + t[1] + ';color:' + t[2] + ';margin-left:0">' + t[0] + '</span>';
@@ -1362,7 +1378,11 @@ function drawStore() {
     '<label>Name</label><input id="s_name" value="' + esc(e.name) + '" placeholder="Golden Crown">' +
     '<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px"><div><label>Price (coins)</label><input id="s_price" inputmode="numeric" value="' + esc(e.price) + '" placeholder="Type price"></div>' +
     '<div><label>Days</label><input id="s_days" inputmode="numeric" value="' + esc(e.days) + '" placeholder="Type days"></div></div>' +
-    '<label>Picture link (optional, starts with https://)</label><input id="s_img" value="' + esc(e.image) + '" placeholder="https://i.ibb.co/.../frame.png"></div>' +
+    '<label>Picture or animation (.png, .webp or .svga)</label>' +
+    '<div style="display:flex;gap:8px;align-items:center"><input id="s_img" style="flex:1" value="' + esc(e.image) + '" placeholder="https://... or upload a file" onchange="showPrev()">' +
+    '<button class="btn sm" onclick="$(&quot;s_file&quot;).click()">Upload file</button>' +
+    '<input type="file" id="s_file" accept=".svga,.png,.webp,.jpg,.jpeg,.gif" style="display:none" onchange="uploadAsset(this)"></div>' +
+    '<div id="s_prev" style="margin-top:10px;width:220px;height:220px;border-radius:14px;background:#1a1030;display:none;overflow:hidden"></div></div>' +
     '<div style="display:flex;align-items:center;gap:10px;margin-top:12px"><span style="font-size:13px">Show in shop</span>' +
     '<label class="sw"><input type="checkbox" id="s_act"' + (e.active !== false ? ' checked' : '') + '><span></span></label>' +
     (e.id ? '<button class="btn l sm" style="margin-left:auto" onclick="cancelEdit()">Cancel</button>' : '') +
@@ -1386,6 +1406,54 @@ function drawStore() {
     '<div class="row2"><button class="btn g" onclick="giveItem()">Give item</button><button class="btn l" onclick="userItems()">See user items</button></div>' +
     '<div id="g_res" style="margin-top:12px"></div></div>';
   $('main').innerHTML = h;
+  showPrev();
+}
+// preview: SVGA plays with the web SVGA player, pictures show as they are
+var SVGA_LIB = null;
+function loadSvgaLib(cb) {
+  if (window.SVGA) return cb();
+  if (SVGA_LIB) { SVGA_LIB.push(cb); return; }
+  SVGA_LIB = [cb];
+  var sc = document.createElement('script');
+  sc.src = 'https://cdn.jsdelivr.net/npm/svgaplayerweb@2.3.1/build/svga.min.js';
+  sc.onload = function () { SVGA_LIB.forEach(function (f) { f(); }); };
+  sc.onerror = function () { toast('Could not load the SVGA preview'); };
+  document.head.appendChild(sc);
+}
+function showPrev() {
+  var box = $('s_prev'), u = ($('s_img') || {}).value || '';
+  if (!box) return;
+  box.innerHTML = '';
+  if (!/^https:\/\//.test(u)) { box.style.display = 'none'; return; }
+  box.style.display = 'block';
+  if (!isSvga(u)) {
+    box.innerHTML = '<img src="' + esc(u) + '" style="width:100%;height:100%;object-fit:contain">';
+    return;
+  }
+  box.innerHTML = '<div id="s_svga" style="width:100%;height:100%"></div>';
+  loadSvgaLib(function () {
+    try {
+      var player = new SVGA.Player('#s_svga'), parser = new SVGA.Parser('#s_svga');
+      parser.load(u, function (item) { player.setVideoItem(item); player.startAnimation(); },
+        function () { box.innerHTML = '<div class="empty" style="color:#fff">Could not play this file</div>'; });
+    } catch (err) { box.innerHTML = '<div class="empty" style="color:#fff">Could not play this file</div>'; }
+  });
+}
+function uploadAsset(inp) {
+  var f = inp.files && inp.files[0];
+  if (!f) return;
+  if (f.size > 3000000) { toast('File is too big (max 3 MB)'); return; }
+  var r = new FileReader();
+  toast('Uploading...');
+  r.onload = function () {
+    api('upload_asset', { name: f.name, data: String(r.result) }).then(function (d) {
+      $('s_img').value = d.url;
+      if (SEDIT) SEDIT.image = d.url;
+      toast('File uploaded');
+      showPrev();
+    }).catch(function (err) { toast(err.message); });
+  };
+  r.readAsDataURL(f);
 }
 function setEdit(k, v) { SEDIT = readEdit(); SEDIT[k] = v; drawStore(); }
 function readEdit() {
