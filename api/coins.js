@@ -612,7 +612,6 @@ module.exports = async (req, res) => {
       const s2 = st.val() || {};
       const score = sc.val() || {};
       let gifts = typeof g.val() === 'number' ? g.val() : 0;
-      if (score.month === m && typeof score.monthScore === 'number') gifts = Math.max(gifts, score.monthScore);
       return res.status(200).json({
         ok: true, month: m, gifts,
         minutes: typeof s2.minutes === 'number' ? s2.minutes : 0,
@@ -700,13 +699,12 @@ module.exports = async (req, res) => {
       const hostIds = Object.keys((await db.ref('agency_hosts/' + code).once('value')).val() || {});
       const hosts = await Promise.all(hostIds.map(async (h) => {
         const [score, liveSnap, shortSnap, name, hostSnap] = await Promise.all([
-          db.ref('host_score/' + h).once('value'),
+          db.ref('salary_gifts/' + month + '/' + h).once('value'),
           db.ref('live_hosts/' + h).once('value'),
           db.ref('wallets/' + h + '/shortId').once('value'),
           userName(h),
           db.ref('hosts/' + h).once('value'),
         ]);
-        const s = score.val() || {};
         const hv = hostSnap.val() || {};
         return {
           uid: h,
@@ -714,7 +712,7 @@ module.exports = async (req, res) => {
           shortId: shortSnap.val() || '',
           live: liveSnap.exists(),
           type: hv.type || 'both',
-          monthIncome: s.month === month && typeof s.monthScore === 'number' ? s.monthScore : 0,
+          monthIncome: typeof score.val() === 'number' ? score.val() : 0,
         };
       }));
       hosts.sort((a, b) => b.monthIncome - a.monthIncome);

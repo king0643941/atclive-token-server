@@ -235,7 +235,7 @@ async function createAgency(ownerUid, name) {
 function monthStats(all, uid, month, giftsMonth, statsMonth, scores) {
   let g = num((giftsMonth || {})[uid]);
   const sc = (scores || {})[uid];
-  if (sc && sc.month === month) g = Math.max(g, num(sc.monthScore));
+  // salary uses only gifts counted by the server (host_score can be written by the app)
   const st = (statsMonth || {})[uid] || {};
   return { gifts: g, minutes: num(st.minutes), days: Object.keys(st.days || {}).length };
 }
@@ -686,7 +686,6 @@ async function handle(body, who) {
     ids.forEach((u) => {
       let g = num(gifts[u]);
       const sc = (scores || {})[u];
-      if (month === now && sc && sc.month === month) g = Math.max(g, num(sc.monthScore));
       let plan = null;
       plans.forEach((p) => { if (g >= p.target) plan = p; });
       const h = all.hosts[u];
