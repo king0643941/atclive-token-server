@@ -141,7 +141,7 @@ function cleanPlans(list) {
 // staff/<emailKey> = { role: 'agency'|'reseller'|'subadmin', uid, name, email, phone,
 //                      username, agencyCode, perms: {..}, salt, hash, ts }
 
-const PERMS = ['users', 'agencies', 'traders', 'coins', 'tx', 'rewards', 'store', 'salary'];
+const PERMS = ['users', 'agencies', 'traders', 'tx', 'rewards', 'store', 'salary'];
 const PERM_OF = {
   users: 'users', live: 'users', hosts: 'users', balance: 'users', set_ban: 'users',
   set_device_ban: 'users', devices: 'users', set_host: 'users',
@@ -149,7 +149,7 @@ const PERM_OF = {
   agencies: 'agencies', agency_hosts: 'agencies', make_agency: 'agencies', remove_agency: 'agencies',
   create_agency_full: 'agencies',
   traders: 'traders', set_reseller: 'traders', create_reseller_full: 'traders',
-  add_coins: 'coins', tx: 'tx',
+  tx: 'tx',
   rewards: 'rewards', save_reward: 'rewards', set_reward_block: 'rewards',
   store_items: 'store', store_save: 'store', store_delete: 'store', store_give: 'store',
   store_take: 'store', user_items: 'store', upload_asset: 'store',
@@ -192,8 +192,13 @@ async function whoIs(body) {
   return { role: st.role, key, uid: st.uid, name: st.name || '', perms: cleanPerms(st.perms), agencyCode: st.agencyCode || '' };
 }
 
+// only the owner (master dashboard) may create, remove or change coins and money settings
+const MASTER_ONLY = ['add_coins', 'set_coins', 'remove_agency', 'salary_save', 'salary_pay',
+  'save_reward', 'set_reward_block'];
+
 function allowed(who, action) {
   if (who.role === 'master') return true;
+  if (MASTER_ONLY.indexOf(action) >= 0) return false;
   if ((ROLE_ACTIONS[who.role] || []).indexOf(action) >= 0) return true;
   if (who.role === 'subadmin') { const need = PERM_OF[action]; return !!(need && who.perms[need]); }
   return false;
@@ -512,6 +517,27 @@ async function handle(body, who) {
     return { ok: true, coins: num(await val('wallets/' + uid + '/coins')) };
   }
 
+  // owner writes the exact coin number for an ID (0 = clear all coins)
+  if (a === 'set_coins') {
+    const uid = await uidFromShortId(body.shortId);
+    if (!uid) return { status: 404, error: 'User not found' };
+    const target = parseInt(body.coins, 10);
+    if (!(target >= 0 && target <= 100000000000)) return { status: 400, error: 'Bad number' };
+    let before = 0;
+    await db.ref('wallets/' + uid + '/coins').transaction((cur) => {
+      before = typeof cur === 'number' ? cur : 0;
+      return target;
+    });
+    const diff = target - before;
+    if (diff !== 0) {
+      await db.ref('txlog').push({
+        type: diff > 0 ? 'admin_add' : 'admin_remove', to: uid, amount: Math.abs(diff),
+        ts: admin.database.ServerValue.TIMESTAMP,
+      });
+    }
+    return { ok: true, coins: target, before, diff };
+  }
+
   if (a === 'balance') {
     const uid = await uidFromShortId(body.shortId);
     if (!uid) return { status: 404, error: 'User not found' };
@@ -520,6 +546,7 @@ async function handle(body, who) {
   }
 
   if (a === 'set_reseller') {
+    if (!body.on && who.role !== 'master') return { status: 403, error: 'Only the owner can remove a coin trader' };
     const uid = await uidFromShortId(body.shortId);
     if (!uid) return { status: 404, error: 'User not found' };
     if (body.on) await db.ref('resellers/' + uid).set(true);
@@ -940,12 +967,12 @@ var MENU_ALL = [
     ['users', 'Users', 'users'], ['live', 'Live', 'users'], ['livecontrol', 'Live Control', 'users'], ['hosts', 'Hosts', 'users'], ['agencies', 'Agencies', 'agencies'], ['traders', 'Coin Traders', 'traders']
   ] },
   { id: 'engage', label: 'Engagement', items: [['rewards', 'Rewards', 'rewards'], ['store', 'Store', 'store']] },
-  { id: 'finance', label: 'Finance', items: [['coins', 'Add Coins', 'coins'], ['tx', 'Transactions', 'tx'], ['plans', 'Salary Plan', 'salary'], ['salary', 'Salary Summary', 'salary']] },
+  { id: 'finance', label: 'Finance', items: [['coins', 'Edit Coins', 'master'], ['tx', 'Transactions', 'tx'], ['plans', 'Salary Plan', 'salary'], ['salary', 'Salary Summary', 'salary']] },
   { id: 'system', label: 'System', items: [['team', 'Team Logins', 'master'], ['logout', 'Logout']] }
 ];
 var MENU = MENU_ALL;
 var TITLES = { dashboard: 'Dashboard', users: 'Users', live: 'Live', hosts: 'Hosts', agencies: 'Agencies',
-  traders: 'Coin Traders', rewards: 'Rewards', store: 'Store', plans: 'Salary Plan', salary: 'Salary Summary', coins: 'Add Coins', tx: 'Transactions',
+  traders: 'Coin Traders', rewards: 'Rewards', store: 'Store', plans: 'Salary Plan', salary: 'Salary Summary', coins: 'Edit Coins', tx: 'Transactions',
   team: 'Team Logins', myagency: 'My Agency', mycoins: 'My Coins', livecontrol: 'Live Control' };
 function buildMenu() {
   if (ME.role === 'agency') { MENU = [{ id: 'myagency', label: 'My Agency', icon: '&#127970;' }, { id: 'logout', label: 'Logout', icon: '&#10162;' }]; return 'myagency'; }
@@ -1136,8 +1163,9 @@ function roleTags(p) {
   return t;
 }
 function userRow(p, mode) {
-  var acts = '<button class="btn g sm" onclick="coinsFor(&quot;' + esc(p.shortId) + '&quot;)">Coins</button>';
-  if (mode === 'users' || mode === 'traders') {
+  var master = ME.role === 'master';
+  var acts = master ? '<button class="btn g sm" onclick="coinsFor(&quot;' + esc(p.shortId) + '&quot;)">Coins</button>' : '';
+  if ((mode === 'users' || mode === 'traders') && (master || !p.reseller)) {
     acts += '<button class="btn ' + (p.reseller ? 'r' : 'l') + ' sm" onclick="setFlag(&quot;set_reseller&quot;,&quot;' + esc(p.shortId) + '&quot;,' + !p.reseller + ')">' + (p.reseller ? 'Remove trader' : 'Make trader') + '</button>';
   }
   if (mode === 'users' || mode === 'hosts') {
@@ -1171,8 +1199,8 @@ function bigUserRow(p) {
     '<td><button class="btn l sm" onclick="showDevices(' + q + id + q + ')">&#128241; ' + p.devices + '</button></td>' +
     '<td>&#129689; ' + fmt(p.coins) + '</td><td>&#128142; ' + fmt(p.earned) + '</td>' +
     '<td>' + esc(when(p.firstSeen)) + '</td>' +
-    '<td><div class="acts"><button class="btn g sm" onclick="coinsFor(' + q + id + q + ')">Coins</button>' +
-    '<button class="btn ' + (p.reseller ? 'r' : 'l') + ' sm" onclick="setFlag(' + q + 'set_reseller' + q + ',' + q + id + q + ',' + !p.reseller + ')">' + (p.reseller ? 'Remove trader' : 'Make trader') + '</button>' +
+    '<td><div class="acts">' + (ME.role === 'master' ? '<button class="btn g sm" onclick="coinsFor(' + q + id + q + ')">Coins</button>' : '') +
+    (ME.role === 'master' || !p.reseller ? '<button class="btn ' + (p.reseller ? 'r' : 'l') + ' sm" onclick="setFlag(' + q + 'set_reseller' + q + ',' + q + id + q + ',' + !p.reseller + ')">' + (p.reseller ? 'Remove trader' : 'Make trader') + '</button>' : '') +
     '<button class="btn ' + (p.host ? 'r' : 'l') + ' sm" onclick="setFlag(' + q + 'set_host' + q + ',' + q + id + q + ',' + !p.host + ')">' + (p.host ? 'Remove host' : 'Make host') + '</button></div></td></tr>';
 }
 function banFlag(action, shortId, kind, el) {
@@ -1312,11 +1340,8 @@ function setFlag(action, shortId, on) {
   if (on) run(); else ask('Are you sure?', '', run);
 }
 function coinsFor(shortId) {
-  ask('Coins for ID ' + shortId + ' (minus to remove, e.g. -500)', '1000', function (v) {
-    api('add_coins', { shortId: shortId, amount: v }).then(function (d) {
-      toast('Done. New balance: ' + fmt(d.coins)); go(PAGE_NAME);
-    }).catch(function (e) { toast(e.message); });
-  });
+  go('coins');
+  setTimeout(function () { if ($('cid')) { $('cid').value = shortId; ecSearch(); } }, 50);
 }
 
 // ---------- agencies ----------
@@ -1340,7 +1365,7 @@ function pAgencies() {
           '<td>' + esc(a.ownerName) + '<br><small style="color:#8a8aa0">ID ' + esc(a.ownerId) + '</small></td>' +
           '<td>' + a.hosts + '</td><td>' + a.requests + '</td><td>&#128142; ' + fmt(a.income) + '</td>' +
           '<td><div class="acts"><button class="btn l sm" onclick="agencyHosts(&quot;' + esc(a.agencyCode) + '&quot;)">Hosts</button>' +
-          '<button class="btn r sm" onclick="removeAgency(&quot;' + esc(a.agencyCode) + '&quot;)">Remove</button></div></td></tr>';
+          (ME.role === 'master' ? '<button class="btn r sm" onclick="removeAgency(&quot;' + esc(a.agencyCode) + '&quot;)">Remove</button>' : '') + '</div></td></tr>';
       });
       h += '</table></div>';
     }
@@ -1380,33 +1405,66 @@ function agencyHosts(code) {
 }
 
 // ---------- finance ----------
+var EC_ID = '', EC_COINS = 0;
 function pCoins() {
   $('main').innerHTML =
-    '<div class="card"><h2>Add or remove coins</h2><div class="sub">Only the owner can create coins</div><div class="form">' +
-    '<label>User ID</label><input id="cid" data-id="1" placeholder="Type user ID" inputmode="numeric">' +
-    '<label>Number of coins</label><input id="camt" placeholder="Type coins" inputmode="numeric"></div>' +
-    '<div class="row2"><button class="btn g" onclick="coinAct(1)">+ Add coins</button><button class="btn r" onclick="coinAct(-1)">- Remove coins</button></div>' +
-    '<button class="btn l" style="width:100%;margin-top:8px" onclick="checkBalance()">View balance</button>' +
+    '<div class="card"><h2>Edit coins</h2><div class="sub">Only the owner can change coins. Type the ID, then write the exact number of coins.</div><div class="form">' +
+    '<label>User ID</label><div class="bar" style="margin:0"><input id="cid" data-id="1" placeholder="Type user ID" inputmode="numeric">' +
+    '<button class="btn" onclick="ecSearch()">Search</button></div></div>' +
     '<div id="cres" style="margin-top:12px"></div></div>';
+  $('cid').addEventListener('keydown', function (e) { if (e.key === 'Enter') ecSearch(); });
   return Promise.resolve();
 }
-function coinAct(sign) {
-  var id = $('cid').value.trim(), n = parseInt($('camt').value, 10);
-  if (!id) { toast('Enter a user ID'); return; }
-  if (!(n > 0)) { toast('Enter a number of coins'); return; }
-  api('add_coins', { shortId: id, amount: sign * n }).then(function (d) {
-    $('cres').innerHTML = '<div class="rank r1"><div class="who"><div>ID ' + esc(id) + '</div><small>' + (sign > 0 ? 'Added ' : 'Removed ') + fmt(n) + ' coins</small></div><div class="amt">&#129689; ' + fmt(d.coins) + '</div></div>';
-    $('camt').value = '';
-  }).catch(function (e) { toast(e.message); });
-}
-function checkBalance() {
+function ecSearch() {
   var id = $('cid').value.trim();
   if (!id) { toast('Enter a user ID'); return; }
   api('balance', { shortId: id }).then(function (d) {
-    var p = d.user;
-    $('cres').innerHTML = '<div class="rank"><div class="av">' + initials(p.name) + '</div><div class="who"><div>' + esc(p.name) + roleTags(p) + '</div><small>ID ' + esc(p.shortId) + ' &middot; Earned ' + fmt(p.earned) + '</small></div><div class="amt">&#129689; ' + fmt(p.coins) + '</div></div>';
-  }).catch(function (e) { toast(e.message); });
+    EC_ID = id; EC_COINS = d.user.coins;
+    ecShow(d.user);
+  }).catch(function (e) { $('cres').innerHTML = ''; toast(e.message); });
 }
+function ecShow(p) {
+  $('cres').innerHTML =
+    '<div class="rank"><div class="av">' + initials(p.name) + '</div><div class="who"><div>' + esc(p.name) + roleTags(p) + '</div><small>ID ' + esc(p.shortId) + '</small></div></div>' +
+    '<div style="display:flex;align-items:center;gap:10px;margin-top:10px"><div><div class="sub" style="margin:0">Coins now</div>' +
+    '<div style="font-size:26px;font-weight:700;color:#d18a00">&#129689; ' + fmt(EC_COINS) + '</div></div>' +
+    '<button class="btn l" style="margin-left:auto" onclick="ecEdit()">&#9998; Edit</button></div><div id="cedit"></div>';
+}
+function ecEdit() {
+  $('cedit').innerHTML =
+    '<div style="border:2px solid #5b4fcf;border-radius:12px;padding:12px;margin-top:12px">' +
+    '<label style="font-size:12px;color:#6b6b80">New number of coins</label>' +
+    '<input id="cnew" inputmode="numeric" value="' + EC_COINS + '" style="width:100%;border:1px solid #5b4fcf;border-radius:10px;padding:10px 12px;font-size:20px;margin-top:4px">' +
+    '<div id="cdiff" style="font-size:13px;margin-top:6px;min-height:18px"></div>' +
+    '<div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px;margin-top:10px">' +
+    '<button class="btn l" onclick="$(&quot;cedit&quot;).innerHTML=&quot;&quot;">Cancel</button>' +
+    '<button class="btn r" onclick="ecSave(0)">Set to 0</button>' +
+    '<button class="btn g" onclick="ecSave(null)">Save</button></div></div>';
+  $('cnew').addEventListener('input', ecDiff);
+  $('cnew').focus();
+}
+function ecDiff() {
+  var v = $('cnew').value.replace(/[^0-9]/g, '');
+  var box = $('cdiff');
+  if (v === '') { box.textContent = ''; return; }
+  var d = Number(v) - EC_COINS;
+  box.style.color = d < 0 ? '#c0392b' : '#0d7a62';
+  box.textContent = d === 0 ? 'No change' : 'Change: ' + (d > 0 ? '+' : '-') + fmt(Math.abs(d)) + ' coins';
+}
+function ecSave(fixed) {
+  var v = fixed === 0 ? '0' : $('cnew').value.replace(/[^0-9]/g, '');
+  if (v === '') { toast('Enter a number'); return; }
+  var n = Number(v);
+  ask('Set ID ' + EC_ID + ' coins from ' + fmt(EC_COINS) + ' to ' + fmt(n) + '?', '', function () {
+    api('set_coins', { shortId: EC_ID, coins: n }).then(function (d) {
+      toast('Saved. New balance: ' + fmt(d.coins));
+      EC_COINS = d.coins;
+      ecSearch();
+    }).catch(function (e) { toast(e.message); });
+  });
+}
+function coinAct() {}
+function checkBalance() {}
 var TX_NAMES = { transfer: 'Trader transfer', admin_add: 'Owner added', admin_remove: 'Owner removed',
   reward_daily: 'Daily check-in reward', reward_live: 'Host live reward', salary: 'Salary',
   store_buy: 'Store purchase', store_gift: 'Store item given free' };
@@ -1577,6 +1635,15 @@ function pPlans() {
   });
 }
 function drawPlans() {
+  if (ME.role !== 'master') {
+    var v = '<div class="card"><h2>Salary plan</h2><div class="sub">View only. Only the owner can change plans.</div>';
+    if (!PLANS.length) v += '<div class="empty">No plans yet</div>';
+    PLANS.forEach(function (p, i) {
+      v += '<div class="rank"><div class="who"><div>Plan ' + (i + 1) + '</div><small>Gift target &#128142; ' + fmt(p.target) + '</small></div><div class="amt" style="color:#d18a00">&#129689; ' + fmt(p.salary) + '</div></div>';
+    });
+    $('main').innerHTML = v + '</div>';
+    return;
+  }
   var h = '<div class="card"><h2>Salary plan<button class="btn sm" style="margin-left:auto" onclick="addPlan()">+ Add plan</button></h2>' +
     '<div class="sub">Host reaches the gift target in a month and gets this salary in coins.</div>';
   if (!PLANS.length) h += '<div class="empty">No plans yet. Tap + Add plan.</div>';
@@ -1623,7 +1690,7 @@ function pSalary() {
         h += '<tr><td>' + (i + 1) + '</td><td>' + esc(r.shortId) + '</td><td>' + esc(r.name) + '</td><td>' + esc(r.agency || '-') + '</td>' +
           '<td>&#128142; ' + fmt(r.gifts) + '</td><td>&#129689; ' + fmt(r.salary) + '</td><td>' +
           (!has ? '<span style="color:#9a9ab0">No target</span>' : r.paid ? '<span class="pill st-on">&#10003; Paid</span>' :
-            '<button class="btn g sm" onclick="paySalary(&quot;' + esc(r.shortId) + '&quot;,' + r.salary + ')">Pay</button>') +
+            (ME.role === 'master' ? '<button class="btn g sm" onclick="paySalary(&quot;' + esc(r.shortId) + '&quot;,' + r.salary + ')">Pay</button>' : '<span style="color:#9a9ab0">Unpaid</span>')) +
           '</td></tr>';
       });
       h += '<tr style="font-weight:600"><td></td><td colspan="4">Total</td><td>&#129689; ' + fmt(tt) + '</td><td></td></tr></table></div>';
@@ -1666,7 +1733,7 @@ function rewardCard(kind, title, sub, cfg, withMinutes) {
     (withMinutes ? '<label>Live time needed (minutes)</label><input id="rm_' + kind + '" inputmode="numeric" value="' + (cfg.minutes || '') + '" placeholder="Type minutes">' : '') +
     '</div><div style="display:flex;align-items:center;gap:10px;margin-top:14px"><span style="font-size:13px">Active</span>' +
     '<label class="sw"><input type="checkbox" id="ro_' + kind + '"' + (on ? ' checked' : '') + '><span></span></label>' +
-    '<button class="btn" style="margin-left:auto" onclick="saveReward(&quot;' + kind + '&quot;)">Save</button></div></div>';
+    (ME.role === 'master' ? '<button class="btn" style="margin-left:auto" onclick="saveReward(&quot;' + kind + '&quot;)">Save</button>' : '<span class="sub" style="margin:0 0 0 auto">Owner only</span>') + '</div></div>';
 }
 function saveReward(kind) {
   var amount = $('ra_' + kind).value.trim();
@@ -1743,7 +1810,7 @@ document.addEventListener('input', function (e) {
 
 // ---------- team logins (owner) ----------
 var TEAM = [];
-var PERM_LIST = [['users', 'Users and ban'], ['agencies', 'Agencies'], ['traders', 'Coin traders'], ['coins', 'Add coins'],
+var PERM_LIST = [['users', 'Users and ban'], ['agencies', 'Agencies'], ['traders', 'Coin traders'],
   ['tx', 'Transactions'], ['rewards', 'Rewards'], ['store', 'Store'], ['salary', 'Salary']];
 function permBoxes(prefix, perms) {
   return '<div style="display:grid;grid-template-columns:1fr 1fr;gap:4px 10px;margin-top:6px">' + PERM_LIST.map(function (p) {
