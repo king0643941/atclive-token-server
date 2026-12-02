@@ -192,9 +192,11 @@ async function whoIs(body) {
   return { role: st.role, key, uid: st.uid, name: st.name || '', perms: cleanPerms(st.perms), agencyCode: st.agencyCode || '' };
 }
 
+const ICON_KEYS = ["logo", "nav_home", "nav_live", "nav_golive", "nav_message", "nav_me", "top_search", "top_ranking", "menu_agency", "menu_wallet", "menu_transfer", "menu_rewards", "menu_shop", "menu_analytics", "menu_level", "menu_ranking", "menu_invite", "menu_host", "menu_help", "menu_recharge", "menu_history", "menu_cp", "menu_posts", "menu_game", "live_chat", "live_game", "live_join", "live_gift", "live_more", "room_chat", "room_mic", "room_mic_off", "room_people", "room_gift", "room_youtube", "room_more"];
+
 // only the owner (master dashboard) may create, remove or change coins and money settings
 const MASTER_ONLY = ['add_coins', 'set_coins', 'remove_agency', 'salary_save', 'salary_pay',
-  'save_reward', 'set_reward_block'];
+  'save_reward', 'set_reward_block', 'app_icons', 'set_app_icon', 'reset_app_icon'];
 
 function allowed(who, action) {
   if (who.role === 'master') return true;
@@ -723,6 +725,27 @@ async function handle(body, who) {
     return { ok: true };
   }
 
+  // ---------- app icons (owner only): custom pictures for places in the app ----------
+  if (a === 'app_icons') {
+    return { ok: true, icons: (await val('app_icons')) || {} };
+  }
+
+  if (a === 'set_app_icon') {
+    const key = String(body.key || '');
+    if (ICON_KEYS.indexOf(key) < 0) return { status: 400, error: 'Unknown icon place' };
+    const url = String(body.url || '');
+    if (url.indexOf('https://') !== 0 || url.length > 300) return { status: 400, error: 'Upload a picture first' };
+    await db.ref('app_icons/' + key).set(url);
+    return { ok: true };
+  }
+
+  if (a === 'reset_app_icon') {
+    const key = String(body.key || '');
+    if (ICON_KEYS.indexOf(key) < 0) return { status: 400, error: 'Unknown icon place' };
+    await db.ref('app_icons/' + key).remove();
+    return { ok: true };
+  }
+
   if (a === 'store_items') {
     const items = (await val('store_items')) || {};
     const list = Object.keys(items).map((id) => Object.assign({ id }, items[id]))
@@ -967,12 +990,12 @@ var MENU_ALL = [
   ] },
   { id: 'engage', label: 'Engagement', items: [['rewards', 'Rewards', 'rewards'], ['store', 'Store', 'store']] },
   { id: 'finance', label: 'Finance', items: [['coins', 'Edit Coins', 'master'], ['tx', 'Transactions', 'tx'], ['plans', 'Salary Plan', 'salary'], ['salary', 'Salary Summary', 'salary']] },
-  { id: 'system', label: 'System', items: [['team', 'Team Logins', 'master'], ['logout', 'Logout']] }
+  { id: 'system', label: 'System', items: [['icons', 'App Icons', 'master'], ['team', 'Team Logins', 'master'], ['logout', 'Logout']] }
 ];
 var MENU = MENU_ALL;
 var TITLES = { dashboard: 'Dashboard', users: 'Users', live: 'Live', hosts: 'Hosts', agencies: 'Agencies',
   traders: 'Coin Traders', rewards: 'Rewards', store: 'Store', plans: 'Salary Plan', salary: 'Salary Summary', coins: 'Edit Coins', tx: 'Transactions',
-  team: 'Team Logins', myagency: 'My Agency', mycoins: 'My Coins', livecontrol: 'Live Control' };
+  team: 'Team Logins', icons: 'App Icons', myagency: 'My Agency', mycoins: 'My Coins', livecontrol: 'Live Control' };
 function buildMenu() {
   if (ME.role === 'agency') { MENU = [{ id: 'myagency', label: 'My Agency', icon: '&#127970;' }, { id: 'logout', label: 'Logout', icon: '&#10162;' }]; return 'myagency'; }
   if (ME.role === 'reseller') { MENU = [{ id: 'mycoins', label: 'My Coins', icon: '&#129689;' }, { id: 'logout', label: 'Logout', icon: '&#10162;' }]; return 'mycoins'; }
@@ -1109,7 +1132,7 @@ function go(page) {
   $('main').innerHTML = '<div class="load">Loading...</div>';
   var f = { dashboard: pDashboard, users: pUsers, live: pLive, hosts: pHosts, agencies: pAgencies,
     traders: pTraders, rewards: pRewards, store: pStore, plans: pPlans, salary: pSalary, coins: pCoins, tx: pTx,
-    team: pTeam, myagency: pMyAgency, mycoins: pMyCoins, livecontrol: pLiveControl }[page];
+    team: pTeam, icons: pIcons, myagency: pMyAgency, mycoins: pMyCoins, livecontrol: pLiveControl }[page];
   if (!f) { $('main').innerHTML = '<div class="card empty">Page not found</div>'; return; }
   f().catch(function (e) { $('main').innerHTML = '<div class="card empty">' + esc(e.message) + '</div>'; });
 }
@@ -1702,6 +1725,64 @@ function paySalary(shortId, amount) {
     api('salary_pay', { shortId: shortId, month: SAL_MONTH, amount: amount }).then(function () { toast('Salary paid'); go('salary'); })
       .catch(function (e) { toast(e.message); });
   });
+}
+
+
+// ---------- app icons ----------
+var ICON_GROUPS = [
+  ["Logo", [["logo", "Login logo", "AT"]]],
+  ["Bottom bar", [["nav_home", "Home", "&#127968;"], ["nav_live", "Live", "&#128250;"], ["nav_golive", "Go Live", "&#9654;"], ["nav_message", "Message", "&#128172;"], ["nav_me", "Me", "&#128100;"]]],
+  ["Home top", [["top_search", "Search", "&#128269;"], ["top_ranking", "Ranking", "&#127942;"]]],
+  ["Profile menu", [["menu_agency", "Agency", "img:agency"], ["menu_wallet", "Wallet", "img:wallet"], ["menu_transfer", "Transfer", "img:transfer"], ["menu_rewards", "Rewards", "img:rewards"], ["menu_shop", "Shop", "img:shop"], ["menu_analytics", "Analytics", "img:analytics"], ["menu_level", "Level", "img:level"], ["menu_ranking", "Ranking", "img:ranking"], ["menu_invite", "Invite", "img:invite"], ["menu_host", "Be host", "img:host"], ["menu_help", "Help", "img:help"], ["menu_recharge", "Recharge", "img:recharge"], ["menu_history", "History", "img:history"], ["menu_cp", "CP", "img:cp"], ["menu_posts", "Posts", "img:posts"], ["menu_game", "Game", "img:game"]]],
+  ["Video live room", [["live_chat", "Chat", "&#128172;"], ["live_game", "Game", "&#127918;"], ["live_join", "Join / Invite", "&#128101;"], ["live_gift", "Gift", "&#127873;"], ["live_more", "More", "&#8943;"]]],
+  ["Audio live room", [["room_chat", "Chat", "&#128172;"], ["room_mic", "Mic on", "&#127908;"], ["room_mic_off", "Mic off", "&#128263;"], ["room_people", "People", "&#128101;"], ["room_gift", "Gift", "&#127873;"], ["room_youtube", "YouTube", "&#9654;"], ["room_more", "More", "&#8943;"]]]
+];
+var ICONS = {}, ICON_KEY = '';
+function pIcons() {
+  return api('app_icons').then(function (d) {
+    ICONS = d.icons || {};
+    var h = '<div class="card"><h2>App Icons</h2><div class="sub">Upload a PNG, WEBP or JPG picture (square, 256x256 or bigger, max 3 MB). ' +
+      'Every phone shows it the next time the app opens. Reset brings back the normal icon. The phone home-screen icon changes only with an app update.</div></div>';
+    ICON_GROUPS.forEach(function (g) {
+      h += '<div class="card"><h2>' + esc(g[0]) + '</h2>';
+      g[1].forEach(function (it) {
+        var key = it[0], cur = ICONS[key];
+        var def = it[2].indexOf('img:') === 0
+          ? '<img src="https://atclive-token-server.vercel.app/api/icons?i=' + it[2].slice(4) + '" style="width:40px;height:40px;object-fit:contain">'
+          : '<span style="font-size:24px;font-weight:700;color:#7a3cd6">' + it[2] + '</span>';
+        var pic = cur ? '<img src="' + esc(cur) + '" style="width:40px;height:40px;object-fit:contain">' : def;
+        h += '<div style="display:flex;align-items:center;gap:10px;padding:8px 0;border-top:1px solid #eee">' +
+          '<div style="width:48px;height:48px;border-radius:12px;background:#f1ecfb;display:flex;align-items:center;justify-content:center;overflow:hidden">' + pic + '</div>' +
+          '<div style="flex:1"><b style="font-size:14px">' + esc(it[1]) + '</b><div class="sub" style="margin:0">' + (cur ? 'Custom' : 'Normal icon') + '</div></div>' +
+          '<button class="btn" onclick="pickIcon(&quot;' + key + '&quot;)">Upload</button>' +
+          (cur ? '<button class="btn l" onclick="resetIcon(&quot;' + key + '&quot;)">Reset</button>' : '') +
+          '</div>';
+      });
+      h += '</div>';
+    });
+    h += '<input type="file" id="icon_file" accept=".png,.webp,.jpg,.jpeg" style="display:none" onchange="uploadIcon(this)">';
+    $('main').innerHTML = h;
+  });
+}
+function pickIcon(key) { ICON_KEY = key; var f = $('icon_file'); f.value = ''; f.click(); }
+function uploadIcon(inp) {
+  var f = inp.files && inp.files[0];
+  if (!f || !ICON_KEY) return;
+  if (!/\\.(png|webp|jpg|jpeg)$/i.test(f.name)) { toast('Only PNG, WEBP or JPG'); return; }
+  if (f.size > 3000000) { toast('File is too big (max 3 MB)'); return; }
+  var key = ICON_KEY, r = new FileReader();
+  toast('Uploading...');
+  r.onload = function () {
+    api('upload_asset', { name: f.name, data: String(r.result) })
+      .then(function (d) { return api('set_app_icon', { key: key, url: d.url }); })
+      .then(function () { toast('Icon saved'); go('icons'); })
+      .catch(function (e) { toast(e.message); });
+  };
+  r.readAsDataURL(f);
+}
+function resetIcon(key) {
+  api('reset_app_icon', { key: key }).then(function () { toast('Normal icon back'); go('icons'); })
+    .catch(function (e) { toast(e.message); });
 }
 
 // ---------- rewards ----------
