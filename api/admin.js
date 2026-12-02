@@ -146,6 +146,7 @@ const PERM_OF = {
   users: 'users', live: 'users', hosts: 'users', balance: 'users', set_ban: 'users',
   set_device_ban: 'users', devices: 'users', set_host: 'users',
   live_control: 'users', live_config_save: 'users', set_live_perm: 'users',
+  reports: 'users', report_done: 'users',
   agencies: 'agencies', agency_hosts: 'agencies', make_agency: 'agencies', remove_agency: 'agencies',
   create_agency_full: 'agencies',
   traders: 'traders', set_reseller: 'traders', create_reseller_full: 'traders',
@@ -590,6 +591,37 @@ async function handle(body, who) {
     return { ok: true };
   }
 
+  // ---------- reports from the app (Report button) ----------
+  if (a === 'reports') {
+    const raw = (await db.ref('reports').limitToLast(300).once('value')).val() || {};
+    const keys = Object.keys(raw).filter((k) => raw[k] && !raw[k].done).reverse().slice(0, 200);
+    const cache = {};
+    async function who(u) {
+      if (!u) return { name: '', shortId: '' };
+      if (!cache[u]) {
+        cache[u] = Promise.all([val('users/' + u + '/name'), val('wallets/' + u + '/shortId'), val('bans/' + u)])
+          .then(([n, sid, b]) => ({ name: typeof n === 'string' && n.trim() ? n.trim().slice(0, 30) : 'ATCLIVE User', shortId: sid || '', banned: !!(b && b.id) }));
+      }
+      return cache[u];
+    }
+    const count = {};
+    keys.forEach((k) => { count[raw[k].to] = (count[raw[k].to] || 0) + 1; });
+    const list = await Promise.all(keys.map(async (k) => {
+      const r = raw[k];
+      const [f, t] = await Promise.all([who(r.from), who(r.to)]);
+      return { id: k, reason: r.reason || 'other', where: r.where || '', ts: r.ts || 0,
+        fromName: f.name, fromId: f.shortId, toName: t.name, toId: t.shortId, toBanned: t.banned, times: count[r.to] || 1 };
+    }));
+    return { ok: true, reports: list };
+  }
+
+  if (a === 'report_done') {
+    const id = String(body.id || '');
+    if (!/^[A-Za-z0-9_-]{10,40}$/.test(id)) return { status: 400, error: 'Bad report' };
+    await db.ref('reports/' + id + '/done').set(true);
+    return { ok: true };
+  }
+
   if (a === 'set_ban') {
     const uid = await uidFromShortId(body.shortId);
     if (!uid) return { status: 404, error: 'User not found' };
@@ -1016,7 +1048,7 @@ var OPEN_GROUP = 'users';
 var MENU_ALL = [
   { id: 'dashboard', label: 'Dashboard', icon: '&#9638;' },
   { id: 'users', label: 'User Management', items: [
-    ['users', 'Users', 'users'], ['live', 'Live', 'users'], ['livecontrol', 'Live Control', 'users'], ['hosts', 'Hosts', 'users'], ['agencies', 'Agencies', 'agencies'], ['traders', 'Coin Traders', 'traders']
+    ['users', 'Users', 'users'], ['live', 'Live', 'users'], ['livecontrol', 'Live Control', 'users'], ['reports', 'Reports', 'users'], ['hosts', 'Hosts', 'users'], ['agencies', 'Agencies', 'agencies'], ['traders', 'Coin Traders', 'traders']
   ] },
   { id: 'engage', label: 'Engagement', items: [['rewards', 'Rewards', 'rewards'], ['store', 'Store', 'store']] },
   { id: 'finance', label: 'Finance', items: [['coins', 'Edit Coins', 'master'], ['tx', 'Transactions', 'tx'], ['plans', 'Salary Plan', 'salary'], ['salary', 'Salary Summary', 'salary']] },
@@ -1025,7 +1057,7 @@ var MENU_ALL = [
 var MENU = MENU_ALL;
 var TITLES = { dashboard: 'Dashboard', users: 'Users', live: 'Live', hosts: 'Hosts', agencies: 'Agencies',
   traders: 'Coin Traders', rewards: 'Rewards', store: 'Store', plans: 'Salary Plan', salary: 'Salary Summary', coins: 'Edit Coins', tx: 'Transactions',
-  team: 'Team Logins', icons: 'App Icons', banners: 'Banners', myagency: 'My Agency', mycoins: 'My Coins', livecontrol: 'Live Control' };
+  team: 'Team Logins', icons: 'App Icons', banners: 'Banners', myagency: 'My Agency', mycoins: 'My Coins', livecontrol: 'Live Control', reports: 'Reports' };
 function buildMenu() {
   if (ME.role === 'agency') { MENU = [{ id: 'myagency', label: 'My Agency', icon: '&#127970;' }, { id: 'logout', label: 'Logout', icon: '&#10162;' }]; return 'myagency'; }
   if (ME.role === 'reseller') { MENU = [{ id: 'mycoins', label: 'My Coins', icon: '&#129689;' }, { id: 'logout', label: 'Logout', icon: '&#10162;' }]; return 'mycoins'; }
@@ -1162,7 +1194,7 @@ function go(page) {
   $('main').innerHTML = '<div class="load">Loading...</div>';
   var f = { dashboard: pDashboard, users: pUsers, live: pLive, hosts: pHosts, agencies: pAgencies,
     traders: pTraders, rewards: pRewards, store: pStore, plans: pPlans, salary: pSalary, coins: pCoins, tx: pTx,
-    team: pTeam, icons: pIcons, banners: pBanners, myagency: pMyAgency, mycoins: pMyCoins, livecontrol: pLiveControl }[page];
+    team: pTeam, icons: pIcons, banners: pBanners, myagency: pMyAgency, mycoins: pMyCoins, livecontrol: pLiveControl, reports: pReports }[page];
   if (!f) { $('main').innerHTML = '<div class="card empty">Page not found</div>'; return; }
   f().catch(function (e) { $('main').innerHTML = '<div class="card empty">' + esc(e.message) + '</div>'; });
 }
@@ -1766,6 +1798,38 @@ function paySalary(shortId, amount) {
 }
 
 
+
+// ---------- reports ----------
+var REASON_NAMES = { nudity: 'Nudity or sexual content', abuse: 'Abuse or bullying', spam: 'Spam or scam', fake: 'Fake account', minor: 'Under 18', other: 'Other' };
+function pReports() {
+  return api('reports').then(function (d) {
+    var q = '&quot;';
+    var h = '<div class="card"><h2>Reports</h2><div class="sub">Users reported from the app. Ban the ID, or Dismiss when it is fine.</div>';
+    if (!d.reports.length) h += '<div class="empty">No new reports</div>';
+    else {
+      h += '<div class="wrap"><table class="tbl"><tr><th>Reported user</th><th>Reason</th><th>Where</th><th>Reported by</th><th>Date</th><th>Actions</th></tr>';
+      d.reports.forEach(function (r) {
+        h += '<tr><td><b>' + esc(r.toName) + '</b><br><small style="color:#8a8aa0">ID ' + esc(r.toId) + (r.times > 1 ? ' &middot; ' + r.times + ' reports' : '') + '</small>' +
+          (r.toBanned ? ' <span class="pill st-off">Banned</span>' : '') + '</td>' +
+          '<td>' + esc(REASON_NAMES[r.reason] || r.reason) + '</td><td>' + esc(r.where) + '</td>' +
+          '<td>' + esc(r.fromName) + '<br><small style="color:#8a8aa0">ID ' + esc(r.fromId) + '</small></td>' +
+          '<td>' + esc(when(r.ts)) + '</td>' +
+          '<td><div class="acts">' + (r.toBanned ? '' : '<button class="btn r sm" onclick="reportBan(' + q + esc(r.toId) + q + ',' + q + r.id + q + ')">Ban ID</button>') +
+          '<button class="btn l sm" onclick="reportDone(' + q + r.id + q + ')">Dismiss</button></div></td></tr>';
+      });
+      h += '</table></div>';
+    }
+    $('main').innerHTML = h + '</div>';
+  });
+}
+function reportBan(shortId, id) {
+  api('set_ban', { shortId: shortId, kind: 'id', on: true }).then(function () {
+    return api('report_done', { id: id });
+  }).then(function () { toast('Banned'); go('reports'); }).catch(function (e) { toast(e.message); });
+}
+function reportDone(id) {
+  api('report_done', { id: id }).then(function () { toast('Dismissed'); go('reports'); }).catch(function (e) { toast(e.message); });
+}
 
 // ---------- banners ----------
 var BANNERS = [];

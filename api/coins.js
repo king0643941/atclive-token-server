@@ -580,6 +580,53 @@ module.exports = async (req, res) => {
       return res.status(200).json({ ok: true, looks });
     }
 
+    // ---------- report and block ----------
+    if (body.action === 'report') {
+      const target = String(body.targetUid || '');
+      if (!/^[A-Za-z0-9_-]{6,64}$/.test(target) || target === uid) return res.status(400).json({ error: 'bad user' });
+      if (!(await db.ref('wallets/' + target).once('value')).exists()) return res.status(404).json({ error: 'user not found' });
+      const REASONS = ['nudity', 'abuse', 'spam', 'fake', 'minor', 'other'];
+      const reason = REASONS.indexOf(body.reason) >= 0 ? body.reason : 'other';
+      const where = ['live', 'audio', 'chat', 'profile'].indexOf(body.where) >= 0 ? body.where : 'app';
+      const rate = await db.ref('report_rate/' + uid + '/' + dayKey()).transaction((c) => (typeof c === 'number' ? c : 0) + 1);
+      if (rate.snapshot.val() > 30) return res.status(429).json({ error: 'too many reports today' });
+      await db.ref('reports').push({ from: uid, to: target, reason, where, ts: admin.database.ServerValue.TIMESTAMP });
+      return res.status(200).json({ ok: true });
+    }
+
+    if (body.action === 'block' || body.action === 'unblock') {
+      const target = String(body.targetUid || '');
+      if (!/^[A-Za-z0-9_-]{6,64}$/.test(target) || target === uid) return res.status(400).json({ error: 'bad user' });
+      if (body.action === 'block') {
+        const count = (await db.ref('blocks/' + uid).once('value')).numChildren();
+        if (count >= 500) return res.status(400).json({ error: 'block list full' });
+        await db.ref('blocks/' + uid + '/' + target).set(admin.database.ServerValue.TIMESTAMP);
+      } else {
+        await db.ref('blocks/' + uid + '/' + target).remove();
+      }
+      return res.status(200).json({ ok: true });
+    }
+
+    if (body.action === 'blocked_list') {
+      const all = (await db.ref('blocks/' + uid).once('value')).val() || {};
+      const list = await Promise.all(Object.keys(all).map(async (u) => ({
+        uid: u,
+        name: await userName(u),
+        shortId: (await db.ref('wallets/' + u + '/shortId').once('value')).val() || '',
+        ts: all[u],
+      })));
+      list.sort((x, y) => (y.ts || 0) - (x.ts || 0));
+      return res.status(200).json({ ok: true, list });
+    }
+
+    // can I enter this host's live or room? (the host may have blocked me)
+    if (body.action === 'block_check') {
+      const host = String(body.hostId || '');
+      if (!/^[A-Za-z0-9_-]{6,64}$/.test(host)) return res.status(200).json({ ok: true, blocked: false });
+      const blocked = (await db.ref('blocks/' + host + '/' + uid).once('value')).exists();
+      return res.status(200).json({ ok: true, blocked });
+    }
+
     if (body.action === 'store_list') {
       const store = await myStore(uid);
       const coins = (await db.ref('wallets/' + uid + '/coins').once('value')).val() || 0;
