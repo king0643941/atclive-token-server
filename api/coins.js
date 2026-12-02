@@ -216,6 +216,18 @@ function dayKey() {
   return new Date(Date.now() + 6 * 3600 * 1000).toISOString().slice(0, 10);
 }
 
+// a live day counts (salary days) only when the day's lives add up to this many minutes
+async function dayMinutesNeeded() {
+  const v = (await db.ref('salary/day_minutes').once('value')).val();
+  return typeof v === 'number' && v >= 0 ? v : 60;
+}
+
+// gifts_day/<uid>/<day> = coins received that day (gifts + live rewards)
+function addDayCoins(uid, amount) {
+  return db.ref('gifts_day/' + uid + '/' + dayKey())
+    .transaction((cur) => (typeof cur === 'number' ? cur : 0) + amount);
+}
+
 async function rewardInfo(uid) {
   const [cfgSnap, blockSnap, claimSnap] = await Promise.all([
     db.ref('rewards/config').once('value'),
@@ -463,6 +475,7 @@ module.exports = async (req, res) => {
       await db
         .ref('salary_gifts/' + monthKey() + '/' + hostId)
         .transaction((cur) => (typeof cur === 'number' ? cur : 0) + gift.price);
+      await addDayCoins(hostId, gift.price);
       await db
         .ref('wallets/' + uid + '/spent')
         .transaction((cur) => (typeof cur === 'number' ? cur : 0) + gift.price);
@@ -625,7 +638,6 @@ module.exports = async (req, res) => {
           : access.canVideoLive || access.canAudioLive;
       if (!ok) return res.status(403).json({ error: 'live closed' });
       await db.ref('reward_live/' + uid).set({ start: admin.database.ServerValue.TIMESTAMP, type: type || 'video' });
-      await db.ref('live_stats/' + monthKey() + '/' + uid + '/days/' + dayKey()).set(true);
       return res.status(200).json({ ok: true });
     }
 
@@ -642,6 +654,16 @@ module.exports = async (req, res) => {
         await db.ref(dayNode + uid + '/' + dayKey())
           .transaction((cur) => (typeof cur === 'number' ? cur : 0) + minutes);
         await db.ref('reward_live/' + uid).remove();
+        // the day counts only when video + audio lives of the day reach the needed time
+        const [v, a, need] = await Promise.all([
+          db.ref('live_day/' + uid + '/' + dayKey()).once('value'),
+          db.ref('live_day_audio/' + uid + '/' + dayKey()).once('value'),
+          dayMinutesNeeded(),
+        ]);
+        const dayTotal = (typeof v.val() === 'number' ? v.val() : 0) + (typeof a.val() === 'number' ? a.val() : 0);
+        if (dayTotal >= need) {
+          await db.ref('live_stats/' + monthKey() + '/' + uid + '/days/' + dayKey()).set(true);
+        }
       }
       return res.status(200).json({ ok: true, minutes });
     }
@@ -662,6 +684,37 @@ module.exports = async (req, res) => {
         minutes: typeof s2.minutes === 'number' ? s2.minutes : 0,
         days: Object.keys(s2.days || {}).length,
       });
+    }
+
+    // host: Live Record page - each day of this month: live minutes, coins, counted or not
+    if (body.action === 'my_record') {
+      const m = monthKey();
+      const today = dayKey();
+      const [vSnap, aSnap, cSnap, runSnap, need] = await Promise.all([
+        db.ref('live_day/' + uid).once('value'),
+        db.ref('live_day_audio/' + uid).once('value'),
+        db.ref('gifts_day/' + uid).once('value'),
+        db.ref('reward_live/' + uid).once('value'),
+        dayMinutesNeeded(),
+      ]);
+      const v = vSnap.val() || {}, au = aSnap.val() || {}, c = cSnap.val() || {};
+      const run = runSnap.val() || {};
+      const nowMin = typeof run.start === 'number' ? Math.max(0, Math.round((Date.now() - run.start) / 60000)) : 0;
+      const rows = [];
+      let okDays = 0, totalMinutes = 0, monthCoins = 0;
+      const last = parseInt(today.slice(8, 10), 10);
+      for (let d = last; d >= 1; d--) {
+        const key = m + '-' + String(d).padStart(2, '0');
+        let minutes = (typeof v[key] === 'number' ? v[key] : 0) + (typeof au[key] === 'number' ? au[key] : 0);
+        if (key === today) minutes += nowMin;
+        const coins = typeof c[key] === 'number' ? c[key] : 0;
+        const ok = minutes > 0 && minutes >= need;
+        if (ok) okDays++;
+        totalMinutes += minutes;
+        monthCoins += coins;
+        rows.push({ day: key, minutes, coins, ok });
+      }
+      return res.status(200).json({ ok: true, today, need, rows, okDays, totalMinutes, monthCoins, live: nowMin > 0 });
     }
 
     // host: claim the live reward after live long enough today
@@ -693,6 +746,7 @@ module.exports = async (req, res) => {
       // live reward is host income (like received gifts), not spendable coins
       await db.ref('salary_gifts/' + monthKey() + '/' + uid)
         .transaction((cur) => (typeof cur === 'number' ? cur : 0) + amount);
+      await addDayCoins(uid, amount);
       await db.ref('wallets/' + uid + '/earned')
         .transaction((cur) => (typeof cur === 'number' ? cur : 0) + amount);
       await db.ref('txlog').push({

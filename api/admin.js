@@ -195,7 +195,7 @@ async function whoIs(body) {
 const ICON_KEYS = ["logo", "nav_home", "nav_live", "nav_golive", "nav_message", "nav_me", "top_search", "top_ranking", "menu_agency", "menu_wallet", "menu_transfer", "menu_rewards", "menu_shop", "menu_analytics", "menu_level", "menu_ranking", "menu_invite", "menu_host", "menu_help", "menu_recharge", "menu_history", "menu_cp", "menu_posts", "menu_game", "live_chat", "live_game", "live_join", "live_gift", "live_more", "room_chat", "room_mic", "room_mic_off", "room_people", "room_gift", "room_youtube", "room_more"];
 
 // only the owner (master dashboard) may create, remove or change coins and money settings
-const MASTER_ONLY = ['add_coins', 'set_coins', 'remove_agency', 'salary_save', 'salary_pay',
+const MASTER_ONLY = ['add_coins', 'set_coins', 'remove_agency', 'salary_save', 'salary_pay', 'day_minutes_save',
   'save_reward', 'set_reward_block', 'app_icons', 'set_app_icon', 'reset_app_icon', 'app_banners', 'save_banners'];
 
 function allowed(who, action) {
@@ -662,7 +662,15 @@ async function handle(body, who) {
   }
 
   if (a === 'salary_plans') {
-    return { ok: true, plans: cleanPlans((await val('salary/plans')) || []) };
+    const dm = await val('salary/day_minutes');
+    return { ok: true, plans: cleanPlans((await val('salary/plans')) || []), dayMinutes: typeof dm === 'number' ? dm : 60 };
+  }
+
+  if (a === 'day_minutes_save') {
+    const n = parseInt(body.minutes, 10);
+    if (!(n >= 1 && n <= 1440)) return { status: 400, error: 'Enter minutes from 1 to 1440' };
+    await db.ref('salary/day_minutes').set(n);
+    return { ok: true, dayMinutes: n };
   }
 
   if (a === 'salary_save') {
@@ -1671,10 +1679,11 @@ function takeItem(shortId, itemId) {
 }
 
 // ---------- salary ----------
-var PLANS = [];
+var PLANS = [], DAY_MIN = 60;
 function pPlans() {
   return api('salary_plans').then(function (d) {
     PLANS = d.plans || [];
+    DAY_MIN = d.dayMinutes || 60;
     drawPlans();
   });
 }
@@ -1688,7 +1697,10 @@ function drawPlans() {
     $('main').innerHTML = v + '</div>';
     return;
   }
-  var h = '<div class="card"><h2>Salary plan<button class="btn sm" style="margin-left:auto" onclick="addPlan()">+ Add plan</button></h2>' +
+  var h = '<div class="card"><h2>Live day rule</h2><div class="sub">A day counts (tick in Live Record, salary days) only when the host is live at least this many minutes that day, video and audio together.</div>' +
+    '<div style="display:flex;gap:8px;align-items:center"><input id="daymin" inputmode="numeric" style="width:110px" value="' + DAY_MIN + '"> minutes per day' +
+    '<button class="btn g sm" style="margin-left:auto" onclick="saveDayMin()">Save</button></div></div>';
+  h += '<div class="card"><h2>Salary plan<button class="btn sm" style="margin-left:auto" onclick="addPlan()">+ Add plan</button></h2>' +
     '<div class="sub">Host reaches the gift target in a month and gets this salary in coins.</div>';
   if (!PLANS.length) h += '<div class="empty">No plans yet. Tap + Add plan.</div>';
   PLANS.forEach(function (p, i) {
@@ -1712,6 +1724,10 @@ function savePlans() {
     .catch(function (e) { toast(e.message); });
 }
 var SAL_MONTH = '';
+function saveDayMin() {
+  api('day_minutes_save', { minutes: $('daymin').value }).then(function (d) { DAY_MIN = d.dayMinutes; toast('Saved: ' + DAY_MIN + ' minutes per day'); })
+    .catch(function (e) { toast(e.message); });
+}
 function pSalary() {
   return api('salary_summary', { month: SAL_MONTH }).then(function (d) {
     SAL_MONTH = d.month;
