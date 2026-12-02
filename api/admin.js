@@ -196,7 +196,7 @@ const ICON_KEYS = ["logo", "nav_home", "nav_live", "nav_golive", "nav_message", 
 
 // only the owner (master dashboard) may create, remove or change coins and money settings
 const MASTER_ONLY = ['add_coins', 'set_coins', 'remove_agency', 'salary_save', 'salary_pay',
-  'save_reward', 'set_reward_block', 'app_icons', 'set_app_icon', 'reset_app_icon'];
+  'save_reward', 'set_reward_block', 'app_icons', 'set_app_icon', 'reset_app_icon', 'app_banners', 'save_banners'];
 
 function allowed(who, action) {
   if (who.role === 'master') return true;
@@ -726,6 +726,28 @@ async function handle(body, who) {
   }
 
   // ---------- app icons (owner only): custom pictures for places in the app ----------
+  // ---------- banners (owner only): home page and audio room, turn one after another ----------
+  if (a === 'app_banners') {
+    const list = (await val('app_banners')) || [];
+    return { ok: true, banners: Array.isArray(list) ? list : Object.values(list) };
+  }
+
+  if (a === 'save_banners') {
+    const list = Array.isArray(body.banners) ? body.banners.slice(0, 8) : [];
+    const clean = [];
+    for (const b of list) {
+      const image = String((b && b.image) || '');
+      if (image.indexOf('https://') !== 0 || image.length > 300) continue;
+      let link = String((b && b.link) || '').trim();
+      if (!(link === '' || link === 'shop' || link === 'rewards' || (link.indexOf('https://') === 0 && link.length <= 300))) {
+        return { status: 400, error: 'Web link must start with https://' };
+      }
+      clean.push({ image, link });
+    }
+    await db.ref('app_banners').set(clean.length ? clean : null);
+    return { ok: true, banners: clean };
+  }
+
   if (a === 'app_icons') {
     return { ok: true, icons: (await val('app_icons')) || {} };
   }
@@ -990,12 +1012,12 @@ var MENU_ALL = [
   ] },
   { id: 'engage', label: 'Engagement', items: [['rewards', 'Rewards', 'rewards'], ['store', 'Store', 'store']] },
   { id: 'finance', label: 'Finance', items: [['coins', 'Edit Coins', 'master'], ['tx', 'Transactions', 'tx'], ['plans', 'Salary Plan', 'salary'], ['salary', 'Salary Summary', 'salary']] },
-  { id: 'system', label: 'System', items: [['icons', 'App Icons', 'master'], ['team', 'Team Logins', 'master'], ['logout', 'Logout']] }
+  { id: 'system', label: 'System', items: [['icons', 'App Icons', 'master'], ['banners', 'Banners', 'master'], ['team', 'Team Logins', 'master'], ['logout', 'Logout']] }
 ];
 var MENU = MENU_ALL;
 var TITLES = { dashboard: 'Dashboard', users: 'Users', live: 'Live', hosts: 'Hosts', agencies: 'Agencies',
   traders: 'Coin Traders', rewards: 'Rewards', store: 'Store', plans: 'Salary Plan', salary: 'Salary Summary', coins: 'Edit Coins', tx: 'Transactions',
-  team: 'Team Logins', icons: 'App Icons', myagency: 'My Agency', mycoins: 'My Coins', livecontrol: 'Live Control' };
+  team: 'Team Logins', icons: 'App Icons', banners: 'Banners', myagency: 'My Agency', mycoins: 'My Coins', livecontrol: 'Live Control' };
 function buildMenu() {
   if (ME.role === 'agency') { MENU = [{ id: 'myagency', label: 'My Agency', icon: '&#127970;' }, { id: 'logout', label: 'Logout', icon: '&#10162;' }]; return 'myagency'; }
   if (ME.role === 'reseller') { MENU = [{ id: 'mycoins', label: 'My Coins', icon: '&#129689;' }, { id: 'logout', label: 'Logout', icon: '&#10162;' }]; return 'mycoins'; }
@@ -1132,7 +1154,7 @@ function go(page) {
   $('main').innerHTML = '<div class="load">Loading...</div>';
   var f = { dashboard: pDashboard, users: pUsers, live: pLive, hosts: pHosts, agencies: pAgencies,
     traders: pTraders, rewards: pRewards, store: pStore, plans: pPlans, salary: pSalary, coins: pCoins, tx: pTx,
-    team: pTeam, icons: pIcons, myagency: pMyAgency, mycoins: pMyCoins, livecontrol: pLiveControl }[page];
+    team: pTeam, icons: pIcons, banners: pBanners, myagency: pMyAgency, mycoins: pMyCoins, livecontrol: pLiveControl }[page];
   if (!f) { $('main').innerHTML = '<div class="card empty">Page not found</div>'; return; }
   f().catch(function (e) { $('main').innerHTML = '<div class="card empty">' + esc(e.message) + '</div>'; });
 }
@@ -1727,6 +1749,79 @@ function paySalary(shortId, amount) {
   });
 }
 
+
+
+// ---------- banners ----------
+var BANNERS = [];
+function pBanners() {
+  return api('app_banners').then(function (d) {
+    BANNERS = d.banners || [];
+    drawBanners();
+  });
+}
+function drawBanners() {
+  var h = '<div class="card"><h2>Banners</h2><div class="sub">Up to 8 banners. They turn one after another on the home page and in the audio room. ' +
+    'Use a wide picture (about 1000x360) or a moving SVGA file, max 3 MB. Press Save after changes.</div></div>';
+  h += '<div class="card">';
+  if (!BANNERS.length) h += '<div class="sub">No banners yet. The app shows its normal banner.</div>';
+  BANNERS.forEach(function (b, i) {
+    var svga = /\\.svga(\\?|$)/i.test(b.image);
+    var pic = svga ? '<div style="width:120px;height:44px;border-radius:8px;background:#f1ecfb;display:flex;align-items:center;justify-content:center;font-weight:700;color:#7a3cd6">SVGA</div>'
+      : '<img src="' + esc(b.image) + '" style="width:120px;height:44px;object-fit:cover;border-radius:8px">';
+    var kind = b.link === 'shop' ? 'shop' : b.link === 'rewards' ? 'rewards' : b.link ? 'web' : '';
+    h += '<div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:10px 0;border-top:1px solid #eee">' +
+      '<b style="width:18px">' + (i + 1) + '</b>' + pic +
+      '<select onchange="bnKind(' + i + ',this.value)">' +
+      '<option value=""' + (kind === '' ? ' selected' : '') + '>No link</option>' +
+      '<option value="shop"' + (kind === 'shop' ? ' selected' : '') + '>Open Shop</option>' +
+      '<option value="rewards"' + (kind === 'rewards' ? ' selected' : '') + '>Open Rewards</option>' +
+      '<option value="web"' + (kind === 'web' ? ' selected' : '') + '>Web link</option></select>' +
+      (kind === 'web' ? '<input style="flex:1;min-width:160px" placeholder="https://..." value="' + esc(b.link) + '" oninput="BANNERS[' + i + '].link=this.value">' : '') +
+      '<button class="btn l sm" onclick="bnMove(' + i + ',-1)">Up</button>' +
+      '<button class="btn l sm" onclick="bnMove(' + i + ',1)">Down</button>' +
+      '<button class="btn r sm" onclick="bnRemove(' + i + ')">Remove</button></div>';
+  });
+  h += '<div style="display:flex;gap:8px;margin-top:12px">' +
+    (BANNERS.length < 8 ? '<button class="btn" onclick="var f=$(&quot;bn_file&quot;);f.value=&quot;&quot;;f.click()">Add banner</button>' : '') +
+    '<button class="btn g" onclick="bnSave()">Save</button></div></div>' +
+    '<input type="file" id="bn_file" accept=".png,.webp,.jpg,.jpeg,.svga" style="display:none" onchange="bnUpload(this)">';
+  $('main').innerHTML = h;
+}
+function bnKind(i, v) {
+  BANNERS[i].link = v === 'web' ? 'https://' : v;
+  drawBanners();
+}
+function bnMove(i, d) {
+  var j = i + d;
+  if (j < 0 || j >= BANNERS.length) return;
+  var t = BANNERS[i]; BANNERS[i] = BANNERS[j]; BANNERS[j] = t;
+  drawBanners();
+}
+function bnRemove(i) { BANNERS.splice(i, 1); drawBanners(); }
+function bnUpload(inp) {
+  var f = inp.files && inp.files[0];
+  if (!f) return;
+  if (!/\\.(png|webp|jpg|jpeg|svga)$/i.test(f.name)) { toast('Only PNG, WEBP, JPG or SVGA'); return; }
+  if (f.size > 3000000) { toast('File is too big (max 3 MB)'); return; }
+  var r = new FileReader();
+  toast('Uploading...');
+  r.onload = function () {
+    api('upload_asset', { name: f.name, data: String(r.result) }).then(function (d) {
+      BANNERS.push({ image: d.url, link: '' });
+      drawBanners();
+      toast('Added. Press Save');
+    }).catch(function (e) { toast(e.message); });
+  };
+  r.readAsDataURL(f);
+}
+function bnSave() {
+  for (var i = 0; i < BANNERS.length; i++) {
+    var l = BANNERS[i].link;
+    if (l && l !== 'shop' && l !== 'rewards' && (l.indexOf('https://') !== 0 || l.length < 12)) { toast('Banner ' + (i + 1) + ': enter a full web link'); return; }
+  }
+  api('save_banners', { banners: BANNERS }).then(function (d) { BANNERS = d.banners || []; drawBanners(); toast('Banners saved'); })
+    .catch(function (e) { toast(e.message); });
+}
 
 // ---------- app icons ----------
 var ICON_GROUPS = [

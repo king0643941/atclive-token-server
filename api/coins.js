@@ -516,6 +516,36 @@ module.exports = async (req, res) => {
       return res.status(200).json({ ok: true, coins });
     }
 
+    // equipped frame + VIP of other people (audio seats, live host, stage guest)
+    if (body.action === 'looks') {
+      const list = Array.isArray(body.uids) ? body.uids : [];
+      const uids = list.filter((u) => typeof u === 'string' && /^[A-Za-z0-9_-]{6,64}$/.test(u)).slice(0, 30);
+      const items = (await db.ref('store_items').once('value')).val() || {};
+      const now = Date.now();
+      const looks = {};
+      await Promise.all(uids.map(async (u) => {
+        const [ownSnap, eqSnap] = await Promise.all([
+          db.ref('user_items/' + u).once('value'),
+          db.ref('user_equipped/' + u + '/frame').once('value'),
+        ]);
+        const own = ownSnap.val() || {};
+        const fid = eqSnap.val();
+        const look = {};
+        if (fid && own[fid] && own[fid].expires > now && items[fid] && items[fid].image) {
+          look.frame = { image: items[fid].image };
+        }
+        let best = null;
+        Object.keys(own).forEach((id) => {
+          if (items[id] && items[id].type === 'vip' && own[id].expires > now && (!best || own[id].expires > best.expires)) {
+            best = { name: items[id].name || 'VIP', image: items[id].image || '', expires: own[id].expires };
+          }
+        });
+        if (best) look.vip = { name: best.name, image: best.image };
+        looks[u] = look;
+      }));
+      return res.status(200).json({ ok: true, looks });
+    }
+
     if (body.action === 'store_list') {
       const store = await myStore(uid);
       const coins = (await db.ref('wallets/' + uid + '/coins').once('value')).val() || 0;
