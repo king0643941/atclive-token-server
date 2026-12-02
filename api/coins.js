@@ -258,6 +258,27 @@ async function rewardInfo(uid) {
 }
 
 // mark today's claim; returns true only the first time today
+// give the live reward once a day when the host's lives of that type reach the reward time
+async function autoLiveReward(uid, audio, totalMinutes) {
+  const info = await rewardInfo(uid);
+  const on = audio ? info.audioRewardOn : info.liveRewardOn;
+  const amount = audio ? info.audioRewardAmount : info.liveRewardAmount;
+  const need = audio ? info.audioRewardMinutes : info.liveRewardMinutes;
+  if (!on || amount <= 0 || totalMinutes < need) return 0;
+  if (!(await db.ref('hosts/' + uid).once('value')).exists()) return 0;
+  if (!(await claimToday(uid, audio ? 'live_audio' : 'live'))) return 0;
+  await db.ref('salary_gifts/' + monthKey() + '/' + uid)
+    .transaction((cur) => (typeof cur === 'number' ? cur : 0) + amount);
+  await addDayCoins(uid, amount);
+  await db.ref('wallets/' + uid + '/earned')
+    .transaction((cur) => (typeof cur === 'number' ? cur : 0) + amount);
+  await db.ref('txlog').push({
+    type: audio ? 'reward_live_audio' : 'reward_live', to: uid, amount,
+    ts: admin.database.ServerValue.TIMESTAMP,
+  });
+  return amount;
+}
+
 async function claimToday(uid, kind) {
   const today = dayKey();
   const tx = await db.ref('reward_claims/' + uid + '/' + kind).transaction((cur) => {
@@ -663,6 +684,14 @@ module.exports = async (req, res) => {
         const dayTotal = (typeof v.val() === 'number' ? v.val() : 0) + (typeof a.val() === 'number' ? a.val() : 0);
         if (dayTotal >= need) {
           await db.ref('live_stats/' + monthKey() + '/' + uid + '/days/' + dayKey()).set(true);
+        }
+        // live reward is given automatically when today's lives of this type reach the reward time
+        const audio = run.type === 'audio';
+        const typeTotal = audio ? (typeof a.val() === 'number' ? a.val() : 0) : (typeof v.val() === 'number' ? v.val() : 0);
+        try {
+          await autoLiveReward(uid, audio, typeTotal);
+        } catch (e) {
+          console.error('auto live reward failed', e);
         }
       }
       return res.status(200).json({ ok: true, minutes });
