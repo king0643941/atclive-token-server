@@ -183,13 +183,28 @@ async function banState(uid) {
 // live_config = { audio: true|false, video: true|false }   (missing = on)
 // live_perms/<uid> = true      (may go video live without being a host)
 
+function cfgSnapVal(snap) {
+  return snap.val() || {};
+}
+
+// user level: total coins sent in gifts (wallets/<uid>/spent)
+const LEVELS = [0, 10000, 50000, 200000, 500000, 1000000, 2000000, 5000000, 10000000, 20000000];
+function levelOf(spent) {
+  let lv = 1;
+  for (let i = 0; i < LEVELS.length; i++) if (spent >= LEVELS[i]) lv = i + 1;
+  return lv;
+}
+
 async function liveAccess(uid) {
-  const [cfgSnap, permSnap, hostSnap, banSnap] = await Promise.all([
+  const [cfgSnap, permSnap, hostSnap, banSnap, spentSnap] = await Promise.all([
     db.ref('live_config').once('value'),
     db.ref('live_perms/' + uid).once('value'),
     db.ref('hosts/' + uid).once('value'),
     db.ref('bans/' + uid + '/live').once('value'),
+    db.ref('wallets/' + uid + '/spent').once('value'),
   ]);
+  const spent = typeof spentSnap.val() === 'number' ? spentSnap.val() : 0;
+  const level = levelOf(spent);
   const cfg = cfgSnap.val() || {};
   const audioOn = cfg.audio !== false;
   const videoOn = cfg.video !== false;
@@ -202,6 +217,10 @@ async function liveAccess(uid) {
     videoPermission,
     canAudioLive: audioOn && !liveBanned,
     canVideoLive: videoOn && !liveBanned && (isHost || videoPermission),
+    level,
+    spent,
+    nextLevelAt: level < LEVELS.length ? LEVELS[level] : 0,
+    videoCallLevel: Number.isInteger(cfgSnapVal(cfgSnap).videoCallLevel) ? cfgSnapVal(cfgSnap).videoCallLevel : 5,
   };
 }
 

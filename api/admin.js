@@ -145,7 +145,7 @@ const PERMS = ['users', 'agencies', 'traders', 'tx', 'rewards', 'store', 'salary
 const PERM_OF = {
   users: 'users', live: 'users', hosts: 'users', balance: 'users', set_ban: 'users',
   set_device_ban: 'users', devices: 'users', set_host: 'users',
-  live_control: 'users', live_config_save: 'users', set_live_perm: 'users',
+  live_control: 'users', live_config_save: 'users', video_call_level: 'users', set_live_perm: 'users',
   reports: 'users', report_done: 'users',
   agencies: 'agencies', agency_hosts: 'agencies', make_agency: 'agencies', remove_agency: 'agencies',
   create_agency_full: 'agencies',
@@ -197,7 +197,7 @@ const ICON_KEYS = ["logo", "nav_home", "nav_live", "nav_golive", "nav_message", 
 
 // only the owner (master dashboard) may create, remove or change coins and money settings
 const MASTER_ONLY = ['add_coins', 'set_coins', 'remove_agency', 'salary_save', 'salary_pay', 'day_minutes_save',
-  'save_reward', 'set_reward_block', 'app_icons', 'set_app_icon', 'reset_app_icon', 'app_banners', 'save_banners'];
+  'save_reward', 'set_reward_block', 'app_icons', 'set_app_icon', 'reset_app_icon', 'app_banners', 'save_banners', 'app_update', 'save_update'];
 
 function allowed(who, action) {
   if (who.role === 'master') return true;
@@ -574,7 +574,14 @@ async function handle(body, who) {
     const [cfg, perms, all] = await Promise.all([val('live_config'), val('live_perms'), loadAll()]);
     const c = cfg || {};
     const list = Object.keys(perms || {}).filter((u) => perms[u] === true).map((u) => person(all, u));
-    return { ok: true, audio: c.audio !== false, video: c.video !== false, users: list };
+    return { ok: true, audio: c.audio !== false, video: c.video !== false, videoCallLevel: Number.isInteger(c.videoCallLevel) ? c.videoCallLevel : 5, users: list };
+  }
+
+  if (a === 'video_call_level') {
+    const lv = parseInt(body.level, 10);
+    if (!(lv >= 1 && lv <= 10)) return { status: 400, error: 'Level must be 1 to 10' };
+    await db.ref('live_config/videoCallLevel').set(lv);
+    return { ok: true, level: lv };
   }
 
   if (a === 'live_config_save') {
@@ -767,6 +774,24 @@ async function handle(body, who) {
 
   // ---------- app icons (owner only): custom pictures for places in the app ----------
   // ---------- banners (owner only): home page and audio room, turn one after another ----------
+  if (a === 'app_update') {
+    const u = (await val('app_update')) || {};
+    return { ok: true, update: u };
+  }
+
+  if (a === 'save_update') {
+    const code = parseInt(body.versionCode, 10);
+    if (!(code >= 1 && code <= 100000)) return { status: 400, error: 'Version number must be 1 or more' };
+    const name = String(body.versionName || '').trim().slice(0, 20);
+    if (!name) return { status: 400, error: 'Enter a version name, like 1.1' };
+    const url = String(body.url || '').trim();
+    if (url.indexOf('https://') !== 0 || url.length > 400) return { status: 400, error: 'Download link must start with https://' };
+    const notes = String(body.notes || '').trim().slice(0, 200);
+    const u = { versionCode: code, versionName: name, url, notes, force: !!body.force, ts: admin.database.ServerValue.TIMESTAMP };
+    await db.ref('app_update').set(u);
+    return { ok: true, update: u };
+  }
+
   if (a === 'app_banners') {
     const list = (await val('app_banners')) || [];
     return { ok: true, banners: Array.isArray(list) ? list : Object.values(list) };
@@ -1052,12 +1077,12 @@ var MENU_ALL = [
   ] },
   { id: 'engage', label: 'Engagement', items: [['rewards', 'Rewards', 'rewards'], ['store', 'Store', 'store']] },
   { id: 'finance', label: 'Finance', items: [['coins', 'Edit Coins', 'master'], ['tx', 'Transactions', 'tx'], ['plans', 'Salary Plan', 'salary'], ['salary', 'Salary Summary', 'salary']] },
-  { id: 'system', label: 'System', items: [['icons', 'App Icons', 'master'], ['banners', 'Banners', 'master'], ['team', 'Team Logins', 'master'], ['logout', 'Logout']] }
+  { id: 'system', label: 'System', items: [['icons', 'App Icons', 'master'], ['banners', 'Banners', 'master'], ['appupdate', 'App Update', 'master'], ['team', 'Team Logins', 'master'], ['logout', 'Logout']] }
 ];
 var MENU = MENU_ALL;
 var TITLES = { dashboard: 'Dashboard', users: 'Users', live: 'Live', hosts: 'Hosts', agencies: 'Agencies',
   traders: 'Coin Traders', rewards: 'Rewards', store: 'Store', plans: 'Salary Plan', salary: 'Salary Summary', coins: 'Edit Coins', tx: 'Transactions',
-  team: 'Team Logins', icons: 'App Icons', banners: 'Banners', myagency: 'My Agency', mycoins: 'My Coins', livecontrol: 'Live Control', reports: 'Reports' };
+  team: 'Team Logins', icons: 'App Icons', banners: 'Banners', appupdate: 'App Update', myagency: 'My Agency', mycoins: 'My Coins', livecontrol: 'Live Control', reports: 'Reports' };
 function buildMenu() {
   if (ME.role === 'agency') { MENU = [{ id: 'myagency', label: 'My Agency', icon: '&#127970;' }, { id: 'logout', label: 'Logout', icon: '&#10162;' }]; return 'myagency'; }
   if (ME.role === 'reseller') { MENU = [{ id: 'mycoins', label: 'My Coins', icon: '&#129689;' }, { id: 'logout', label: 'Logout', icon: '&#10162;' }]; return 'mycoins'; }
@@ -1194,7 +1219,7 @@ function go(page) {
   $('main').innerHTML = '<div class="load">Loading...</div>';
   var f = { dashboard: pDashboard, users: pUsers, live: pLive, hosts: pHosts, agencies: pAgencies,
     traders: pTraders, rewards: pRewards, store: pStore, plans: pPlans, salary: pSalary, coins: pCoins, tx: pTx,
-    team: pTeam, icons: pIcons, banners: pBanners, myagency: pMyAgency, mycoins: pMyCoins, livecontrol: pLiveControl, reports: pReports }[page];
+    team: pTeam, icons: pIcons, banners: pBanners, appupdate: pAppUpdate, myagency: pMyAgency, mycoins: pMyCoins, livecontrol: pLiveControl, reports: pReports }[page];
   if (!f) { $('main').innerHTML = '<div class="card empty">Page not found</div>'; return; }
   f().catch(function (e) { $('main').innerHTML = '<div class="card empty">' + esc(e.message) + '</div>'; });
 }
@@ -1360,6 +1385,10 @@ function pLiveControl() {
     var h = '<div class="card"><h2>Live switches</h2><div class="sub">Turn live on or off for everyone. Works right away, change it any time.</div>' +
       sw2('audio', d.audio, 'Audio Live', 'Every user can start audio live') +
       sw2('video', d.video, 'Video Live', 'Hosts and permitted IDs can start video live') + '</div>';
+    h += '<div class="card"><h2>Guest video call</h2><div class="sub">On a video live, guests can always join with audio. To open the camera a guest needs at least this level. ' +
+      'Levels: Lv 2 = 10,000 coins sent in gifts, Lv 3 = 50,000, Lv 4 = 200,000, Lv 5 = 500,000, Lv 6 = 1M, Lv 7 = 2M, Lv 8 = 5M, Lv 9 = 10M, Lv 10 = 20M.</div>' +
+      '<div style="display:flex;gap:8px;align-items:center">From Lv <input id="vclv" inputmode="numeric" style="width:80px" value="' + d.videoCallLevel + '">' +
+      '<button class="btn g sm" style="margin-left:auto" onclick="saveVcLevel()">Save</button></div></div>';
     h += '<div class="card"><h2>Video live permission</h2><div class="sub">This ID can go video live without being a host</div>' +
       '<div class="form"><input id="lp_id" data-id="1" inputmode="numeric" placeholder="Type user ID"></div>' +
       '<button class="btn g" style="width:100%;margin-top:10px" onclick="livePerm($(&quot;lp_id&quot;).value,true)">Give permission</button></div>';
@@ -1372,6 +1401,10 @@ function pLiveControl() {
     });
     $('main').innerHTML = h + '</div>';
   });
+}
+function saveVcLevel() {
+  api('video_call_level', { level: $('vclv').value }).then(function (d) { toast('Video call from Lv ' + d.level); })
+    .catch(function (e) { toast(e.message); });
 }
 function liveSwitch(kind, el) {
   var on = el.checked;
@@ -1833,6 +1866,27 @@ function reportDone(id) {
 
 // ---------- banners ----------
 var BANNERS = [];
+var UPD = {};
+function pAppUpdate() {
+  return api('app_update').then(function (d) {
+    UPD = d.update || {};
+    var h = '<div class="card"><h2>App Update</h2><div class="sub">When you make a new APK: put it online, then set a higher version number here and press Save. ' +
+      'Everyone with an older app sees an Update box. Must update hides the Later button.</div>' +
+      '<label class="sub">Version number (same as versionCode in build.gradle)</label><input id="upcode" inputmode="numeric" value="' + esc(String(UPD.versionCode || '')) + '">' +
+      '<label class="sub">Version name (like 1.1)</label><input id="upname" value="' + esc(UPD.versionName || '') + '">' +
+      '<label class="sub">Download link (https://...)</label><input id="upurl" value="' + esc(UPD.url || '') + '">' +
+      '<label class="sub">What is new (short)</label><input id="upnotes" maxlength="200" value="' + esc(UPD.notes || '') + '">' +
+      '<label style="display:flex;align-items:center;gap:8px;margin:12px 0"><input type="checkbox" id="upforce" style="width:auto"' + (UPD.force ? ' checked' : '') + '> Must update (no Later button)</label>' +
+      '<button class="btn g" onclick="saveUpdate()">Save</button></div>';
+    $('main').innerHTML = h;
+  });
+}
+function saveUpdate() {
+  api('save_update', { versionCode: $('upcode').value, versionName: $('upname').value, url: $('upurl').value,
+    notes: $('upnotes').value, force: $('upforce').checked })
+    .then(function () { toast('Update saved'); go('appupdate'); }).catch(function (e) { toast(e.message); });
+}
+
 function pBanners() {
   return api('app_banners').then(function (d) {
     BANNERS = d.banners || [];
