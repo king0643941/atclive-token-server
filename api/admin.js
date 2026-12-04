@@ -1970,7 +1970,7 @@ var ICONS = {}, ICON_KEY = '';
 function pIcons() {
   return api('app_icons').then(function (d) {
     ICONS = d.icons || {};
-    var h = '<div class="card"><h2>App Icons</h2><div class="sub">Upload a PNG, WEBP or JPG picture (square, 256x256 or bigger, max 3 MB). ' +
+    var h = '<div class="card"><h2>App Icons</h2><div class="sub">Upload a PNG, WEBP or JPG picture, or a moving SVGA file (square, 256x256 or bigger, max 3 MB). ' +
       'Every phone shows it the next time the app opens. Reset brings back the normal icon. The phone home-screen icon changes only with an app update.</div></div>';
     ICON_GROUPS.forEach(function (g) {
       h += '<div class="card"><h2>' + esc(g[0]) + '</h2>';
@@ -1989,7 +1989,7 @@ function pIcons() {
       });
       h += '</div>';
     });
-    h += '<input type="file" id="icon_file" accept=".png,.webp,.jpg,.jpeg" style="display:none" onchange="uploadIcon(this)">';
+    h += '<input type="file" id="icon_file" accept=".png,.webp,.jpg,.jpeg,.svga" style="display:none" onchange="uploadIcon(this)">';
     $('main').innerHTML = h;
   });
 }
@@ -1997,7 +1997,7 @@ function pickIcon(key) { ICON_KEY = key; var f = $('icon_file'); f.value = ''; f
 function uploadIcon(inp) {
   var f = inp.files && inp.files[0];
   if (!f || !ICON_KEY) return;
-  if (!/\\.(png|webp|jpg|jpeg)$/i.test(f.name)) { toast('Only PNG, WEBP or JPG'); return; }
+  if (!/\\.(png|webp|jpg|jpeg|svga)$/i.test(f.name)) { toast('Only PNG, WEBP, JPG or SVGA'); return; }
   if (f.size > 3000000) { toast('File is too big (max 3 MB)'); return; }
   var key = ICON_KEY, r = new FileReader();
   toast('Uploading...');
