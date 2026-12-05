@@ -42,6 +42,26 @@ function weekKey() {
   return d.toISOString().slice(0, 10);
 }
 function num(v, def) { return typeof v === 'number' && isFinite(v) ? v : def; }
+// Firebase turns {0:..,1:..} into an array: always give the app a plain {index: amount} object
+function toObj(v) {
+  const out = {};
+  if (Array.isArray(v)) v.forEach((x, i) => { if (typeof x === 'number' && x > 0) out[i] = x; });
+  else if (v && typeof v === 'object') Object.keys(v).forEach((k) => { if (typeof v[k] === 'number' && v[k] > 0) out[k] = v[k]; });
+  return out;
+}
+
+// biggest winners of a finished round (shown to everyone)
+async function roundWinners(db, game, rid, result, cfg) {
+  const all = (await db.ref('game_rounds/' + game + '/' + rid + '/bets').once('value')).val() || {};
+  const mult = game === 'greedy' ? cfg.items[result.win].mult : cfg.mult;
+  const list = [];
+  Object.keys(all).forEach((u) => {
+    const stake = num(toObj(all[u])[result.win], 0);
+    if (stake > 0) list.push({ uid: u, win: Math.floor(stake * mult) });
+  });
+  list.sort((a, b) => b.win - a.win);
+  return Promise.all(list.slice(0, 3).map(async (x) => ({ name: await userName(db, x.uid), win: x.win })));
+}
 
 // clean config: always complete, always safe
 function cleanConfig(game, raw) {
@@ -240,10 +260,11 @@ async function settle(db, admin, uid, game, rid, cfg) {
   if (!result) return 0;
   const paid = await db.ref(base + '/paid/' + uid).transaction((cur) => (cur ? undefined : true));
   if (!paid.committed) return 0;
-  const stake = num(bets[result.win], 0);
+  const stake = num(toObj(bets)[result.win], 0);
   const mult = game === 'greedy' ? cfg.items[result.win].mult : cfg.mult;
   const win = Math.floor(stake * mult);
-  const spent = Object.keys(bets).reduce((s, k) => s + num(bets[k], 0), 0);
+  const bo = toObj(bets);
+  const spent = Object.keys(bo).reduce((s, k) => s + num(bo[k], 0), 0);
   const day = dayKey();
   await db.ref('game_stats/' + day + '/' + game).transaction((cur) => {
     const c = cur || {};
@@ -311,8 +332,8 @@ async function appAction(db, admin, uid, body) {
     const base = 'game_rounds/' + game + '/' + cur.rid;
     const [chips, totals, mine, recent, winDay] = await Promise.all([
       chipsOf(db, uid),
-      db.ref(base + '/totals').once('value').then((s) => s.val() || {}),
-      db.ref(base + '/bets/' + uid).once('value').then((s) => s.val() || {}),
+      db.ref(base + '/totals').once('value').then((s) => toObj(s.val())),
+      db.ref(base + '/bets/' + uid).once('value').then((s) => toObj(s.val())),
       db.ref('game_recent/' + game).once('value').then((s) => s.val() || []),
       db.ref('game_users/' + uid + '/winDay').once('value').then((s) => s.val() || {}),
     ]);
@@ -324,7 +345,10 @@ async function appAction(db, admin, uid, body) {
       winToday: winDay.day === dayKey() ? num(winDay.amount, 0) : 0,
       lastWin: settled.win, lastRid: settled.rid, bets: BETS,
     };
-    if (result) { pub.result = { win: result.win, hands: result.hands || null, names: result.names || null }; }
+    if (result) {
+      pub.result = { win: result.win, hands: result.hands || null, names: result.names || null };
+      pub.winners = await roundWinners(db, game, cur.rid, result, cfg);
+    }
     if (game === 'greedy') {
       pub.items = cfg.items.map((it) => ({ name: it.name, icon: it.icon, mult: it.mult }));
       pub.center = cfg.center;
