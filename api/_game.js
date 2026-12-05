@@ -274,8 +274,34 @@ async function userName(db, uid) {
   return typeof n === 'string' && n.trim() ? n.trim().slice(0, 30) : 'ATCLIVE User';
 }
 
+// ---------- game list (built-in games + games from other companies, opened by link) ----------
+function cleanList(raw) {
+  const arr = Array.isArray(raw) ? raw : [];
+  return arr.slice(0, 30).map((g) => {
+    const x = g && typeof g === 'object' ? g : {};
+    const url = typeof x.url === 'string' ? x.url.trim().slice(0, 500) : '';
+    return {
+      name: typeof x.name === 'string' && x.name.trim() ? x.name.trim().slice(0, 30) : 'Game',
+      icon: typeof x.icon === 'string' ? x.icon.trim().slice(0, 300) : '',
+      url: url.indexOf('https://') === 0 ? url : '',
+      on: x.on !== false,
+    };
+  }).filter((g) => g.url);
+}
+async function getList(db) {
+  return cleanList((await db.ref('game_config/list').once('value')).val());
+}
+
 // ---------- app actions (from coins.js, user already logged in) ----------
 async function appAction(db, admin, uid, body) {
+  if (body.action === 'game_list') {
+    const [list, greedy, teenpatti] = await Promise.all([getList(db), getConfig(db, 'greedy'), getConfig(db, 'teenpatti')]);
+    const games = [];
+    if (greedy.on) games.push({ id: 'greedy', name: 'Greedy', icon: greedy.center || '🦁' });
+    if (teenpatti.on) games.push({ id: 'teenpatti', name: 'Teen Patti', icon: teenpatti.cardBack || '🃏' });
+    list.forEach((g) => { if (g.on) games.push({ id: 'link', name: g.name, icon: g.icon || '🎮', url: g.url }); });
+    return { status: 200, json: { ok: true, games } };
+  }
   const game = GAMES.indexOf(body.game) >= 0 ? body.game : 'greedy';
   const cfg = await getConfig(db, game);
   const cur = timing(cfg);
@@ -325,7 +351,7 @@ async function appAction(db, admin, uid, body) {
       if (have < amount) { ok = false; return undefined; }
       ok = true; return have - amount;
     });
-    if (!tx.committed || !ok) return { status: 400, json: { error: 'Not enough free chips' } };
+    if (!tx.committed || !ok) return { status: 400, json: { error: 'Not enough chips' } };
     const base = 'game_rounds/' + game + '/' + cur.rid;
     await Promise.all([
       db.ref(base + '/bets/' + uid + '/' + idx).transaction((c) => num(c, 0) + amount),
@@ -347,7 +373,7 @@ async function appAction(db, admin, uid, body) {
 
 // ---------- dashboard ----------
 async function adminConfig(db) {
-  const [greedy, teenpatti, daily] = await Promise.all([getConfig(db, 'greedy'), getConfig(db, 'teenpatti'), getDaily(db)]);
+  const [greedy, teenpatti, daily, list] = await Promise.all([getConfig(db, 'greedy'), getConfig(db, 'teenpatti'), getDaily(db), getList(db)]);
   const day = dayKey();
   const stats = (await db.ref('game_stats/' + day).once('value')).val() || {};
   const topRaw = (await db.ref('game_top/' + weekKey()).orderByValue().limitToLast(10).once('value')).val() || {};
@@ -359,10 +385,15 @@ async function adminConfig(db) {
   })));
   const logRaw = (await db.ref('game_log').limitToLast(10).once('value')).val() || {};
   const log = Object.keys(logRaw).reverse().map((k) => logRaw[k]);
-  return { greedy, teenpatti, daily, stats, top, log, week: weekKey(), day };
+  return { greedy, teenpatti, daily, list, stats, top, log, week: weekKey(), day };
 }
 
 async function adminSave(db, body) {
+  if (Array.isArray(body.list)) {
+    const list = cleanList(body.list);
+    await db.ref('game_config/list').set(list);
+    return { list };
+  }
   if (body.daily !== undefined) {
     const d = parseInt(body.daily, 10);
     if (!(d >= 0 && d <= 10000000)) throw new Error('Daily chips must be 0 or more');
@@ -377,6 +408,15 @@ async function adminSave(db, body) {
   return null;
 }
 
+// owner gives game chips to any user (chips are for games only, never coins or income)
+async function adminGiveChips(db, uid, amount) {
+  const n = parseInt(amount, 10);
+  if (!(n >= 1 && n <= 100000000)) throw new Error('Enter 1 to 100,000,000 chips');
+  await chipsOf(db, uid);
+  const tx = await db.ref('game_chips/' + uid + '/chips').transaction((c) => num(c, 0) + n);
+  return tx.snapshot.val();
+}
+
 async function adminNext(db, body) {
   if (GAMES.indexOf(body.game) < 0) throw new Error('Unknown game');
   const max = body.game === 'greedy' ? DEFAULTS.greedy.items.length : 3;
@@ -386,4 +426,4 @@ async function adminNext(db, body) {
   return v;
 }
 
-module.exports = { appAction, adminConfig, adminSave, adminNext, DEFAULTS, handRank, compareHands, cleanConfig };
+module.exports = { appAction, adminConfig, adminSave, adminNext, adminGiveChips, DEFAULTS, handRank, compareHands, cleanConfig };

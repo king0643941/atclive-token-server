@@ -197,7 +197,7 @@ const ICON_KEYS = ["logo", "nav_home", "nav_live", "nav_golive", "nav_message", 
 
 // only the owner (master dashboard) may create, remove or change coins and money settings
 const MASTER_ONLY = ['add_coins', 'set_coins', 'remove_agency', 'salary_save', 'salary_pay', 'day_minutes_save',
-  'save_reward', 'set_reward_block', 'app_icons', 'set_app_icon', 'reset_app_icon', 'app_banners', 'save_banners', 'app_update', 'save_update', 'game_config', 'game_save', 'game_next'];
+  'save_reward', 'set_reward_block', 'app_icons', 'set_app_icon', 'reset_app_icon', 'app_banners', 'save_banners', 'app_update', 'save_update', 'game_config', 'game_save', 'game_next', 'game_give'];
 
 function allowed(who, action) {
   if (who.role === 'master') return true;
@@ -782,6 +782,14 @@ async function handle(body, who) {
     try {
       const cfg = await require('./_game.js').adminSave(db, body);
       return { ok: true, config: cfg };
+    } catch (e) { return { status: 400, error: e.message }; }
+  }
+  if (a === 'game_give') {
+    const target = await uidFromShortId(String(body.shortId || '').trim());
+    if (!target) return { status: 404, error: 'User not found' };
+    try {
+      const chips = await require('./_game.js').adminGiveChips(db, target, body.amount);
+      return { ok: true, chips };
     } catch (e) { return { status: 400, error: e.message }; }
   }
   if (a === 'game_next') {
@@ -1905,10 +1913,18 @@ function pGames() {
   return api('game_config').then(function (d) {
     GC = d;
     var g = d.greedy, t = d.teenpatti, st = d.stats || {};
-    function stat(name, k) { var x = st[k] || {}; return '<tr><td>' + name + '</td><td>' + num(x.plays || 0) + '</td><td>' + num(x.bets || 0) + '</td><td>' + num(x.wins || 0) + '</td></tr>'; }
-    var h = '<div class="card"><h2>Game Control</h2><div class="sub">Games use free chips only. Chips are given free every day; they cannot be bought and never turn into coins or income.</div>' +
+    function stat(name, k) { var x = st[k] || {}; return '<tr><td>' + name + '</td><td>' + fmt(x.plays || 0) + '</td><td>' + fmt(x.bets || 0) + '</td><td>' + fmt(x.wins || 0) + '</td></tr>'; }
+    var h = '<div class="card"><h2>Game Control</h2><div class="sub">Games use chips only. Chips are given free (daily, or by you below); they cannot be bought and never turn into coins or income.</div>' +
       '<div style="display:flex;gap:8px;align-items:center">Free chips every day <input id="gdaily" inputmode="numeric" style="width:120px" value="' + d.daily + '">' +
-      '<button class="btn g sm" onclick="gSaveDaily()">Save</button></div></div>';
+      '<button class="btn g sm" onclick="gSaveDaily()">Save</button></div></div>' +
+      '<div class="card"><h2>Give chips</h2><div class="sub">Give game chips to any user ID, free.</div>' +
+      '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">User ID <input id="gc_id" inputmode="numeric" style="width:110px">' +
+      ' Chips <input id="gc_amt" inputmode="numeric" style="width:130px" placeholder="100000">' +
+      ' <button class="btn g sm" onclick="gGive()">Give</button></div></div>' +
+      '<div class="card"><h2>Game list</h2><div class="sub">Games shown in the app. Greedy and Teen Patti turn on or off with their own Game on switch below. ' +
+      'Add other games by link (https://). They open inside the app.</div><div id="glist"></div>' +
+      '<div class="acts" style="margin-top:10px"><button class="btn l sm" onclick="glAdd()">Add game</button>' +
+      '<button class="btn g sm" onclick="glSave()">Save list</button></div></div>';
     // ---- greedy ----
     h += '<div class="card"><h2>Greedy</h2>' +
       '<div class="acts" style="flex-wrap:wrap;gap:12px;align-items:center">' +
@@ -1959,7 +1975,7 @@ function pGames() {
     if (!d.top.length) h += '<div class="empty">No players yet</div>';
     else {
       h += '<div class="wrap"><table class="tbl"><tr><th>#</th><th>Name</th><th>ID</th><th>Chips won</th></tr>';
-      d.top.forEach(function (p, i) { h += '<tr><td>' + (i + 1) + '</td><td>' + esc(p.name) + '</td><td>' + esc(p.shortId) + '</td><td>' + num(p.win) + '</td></tr>'; });
+      d.top.forEach(function (p, i) { h += '<tr><td>' + (i + 1) + '</td><td>' + esc(p.name) + '</td><td>' + esc(p.shortId) + '</td><td>' + fmt(p.win) + '</td></tr>'; });
       h += '</table></div>';
     }
     h += '</div>';
@@ -1973,7 +1989,39 @@ function pGames() {
     }
     h += '<input type="file" id="g_file" accept=".png,.webp,.jpg,.jpeg,.svga" style="display:none" onchange="gFile(this)">';
     $('main').innerHTML = h;
+    GL = (d.list || []).slice();
+    glDraw();
   });
+}
+var GL = [], GLUP = -1;
+function glDraw() {
+  var h = '';
+  if (!GL.length) h = '<div class="empty">No other games yet</div>';
+  GL.forEach(function (g, i) {
+    h += '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:8px 0;border-bottom:1px solid #eee">' +
+      '<span style="width:44px;text-align:center">' + gIcon(g.icon || '🎮', 36) + '</span>' +
+      '<input style="width:110px" placeholder="Name" value="' + esc(g.name) + '" oninput="GL[' + i + '].name=this.value">' +
+      '<input style="flex:1;min-width:160px" placeholder="https://..." value="' + esc(g.url) + '" oninput="GL[' + i + '].url=this.value">' +
+      '<label><input type="checkbox" style="width:auto"' + (g.on !== false ? ' checked' : '') + ' onchange="GL[' + i + '].on=this.checked"> On</label>' +
+      '<button class="btn l sm" onclick="glIcon(' + i + ')">Icon</button>' +
+      '<button class="btn l sm" onclick="glMove(' + i + ',-1)">Up</button>' +
+      '<button class="btn r sm" onclick="GL.splice(' + i + ',1);glDraw()">Remove</button></div>';
+  });
+  $('glist').innerHTML = h;
+}
+function glAdd() { GL.push({ name: 'Game', icon: '', url: '', on: true }); glDraw(); }
+function glMove(i, d) { var j = i + d; if (j < 0 || j >= GL.length) return; var t = GL[i]; GL[i] = GL[j]; GL[j] = t; glDraw(); }
+function glSave() {
+  for (var i = 0; i < GL.length; i++) {
+    if (String(GL[i].url || '').indexOf('https://') !== 0) { toast('Game ' + (i + 1) + ': link must start with https://'); return; }
+  }
+  api('game_save', { list: GL }).then(function () { toast('Game list saved'); go('games'); }).catch(function (e) { toast(e.message); });
+}
+function glIcon(i) { GLUP = i; GUP = null; $('g_file').value = ''; $('g_file').click(); }
+function gGive() {
+  api('game_give', { shortId: $('gc_id').value, amount: $('gc_amt').value })
+    .then(function (d) { toast('Done. Chips now: ' + fmt(d.chips)); $('gc_amt').value = ''; })
+    .catch(function (e) { toast(e.message); });
 }
 function gSaveDaily() {
   api('game_save', { daily: $('gdaily').value }).then(function () { toast('Saved'); }).catch(function (e) { toast(e.message); });
@@ -1995,7 +2043,7 @@ function gNext(game) {
   var v = parseInt($(game === 'greedy' ? 'g_next' : 't_next').value, 10);
   api('game_next', { game: game, idx: v }).then(function (d) { toast(d.next >= 0 ? 'Next round is set' : 'Back to Auto'); }).catch(function (e) { toast(e.message); });
 }
-function gUpload(game, what, i) { GUP = { game: game, what: what, i: i }; $('g_file').value = ''; $('g_file').click(); }
+function gUpload(game, what, i) { GLUP = -1; GUP = { game: game, what: what, i: i }; $('g_file').value = ''; $('g_file').click(); }
 function gApply(url) {
   var cfg = gCollect(GUP.game);
   if (GUP.what === 'center') cfg.center = url;
@@ -2007,13 +2055,16 @@ function gApply(url) {
 function gClear(game, what, i) { GUP = { game: game, what: what, i: i }; gApply('').catch(function (e) { toast(e.message); }); }
 function gFile(inp) {
   var f = inp.files && inp.files[0];
-  if (!f || !GUP) return;
+  if (!f || (!GUP && GLUP < 0)) return;
   if (!/\\.(png|webp|jpg|jpeg|svga)$/i.test(f.name)) { toast('Only PNG, WEBP, JPG or SVGA'); return; }
   if (f.size > 3000000) { toast('File is too big (max 3 MB)'); return; }
   var r = new FileReader();
   toast('Uploading...');
   r.onload = function () {
-    api('upload_asset', { name: f.name, data: String(r.result) }).then(function (d) { return gApply(d.url); })
+    api('upload_asset', { name: f.name, data: String(r.result) }).then(function (d) {
+      if (GLUP >= 0) { GL[GLUP].icon = d.url; GLUP = -1; glDraw(); toast('Icon added. Press Save list'); return; }
+      return gApply(d.url);
+    })
       .catch(function (e) { toast(e.message); });
   };
   r.readAsDataURL(f);
