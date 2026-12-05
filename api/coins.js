@@ -451,6 +451,12 @@ module.exports = async (req, res) => {
     const uid = await getUid(body.idToken);
     if (!uid) return res.status(401).json({ error: 'login required' });
 
+    // mini games (free chips only) live in _game.js
+    if (typeof body.action === 'string' && body.action.indexOf('game_') === 0) {
+      const out = await require('./_game.js').appAction(db, admin, uid, body);
+      return res.status(out.status).json(out.json);
+    }
+
     // remember which device this account uses
     const deviceId = cleanDevice(body.deviceId);
     if (body.action === 'register') {

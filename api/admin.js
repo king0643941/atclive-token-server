@@ -197,7 +197,7 @@ const ICON_KEYS = ["logo", "nav_home", "nav_live", "nav_golive", "nav_message", 
 
 // only the owner (master dashboard) may create, remove or change coins and money settings
 const MASTER_ONLY = ['add_coins', 'set_coins', 'remove_agency', 'salary_save', 'salary_pay', 'day_minutes_save',
-  'save_reward', 'set_reward_block', 'app_icons', 'set_app_icon', 'reset_app_icon', 'app_banners', 'save_banners', 'app_update', 'save_update'];
+  'save_reward', 'set_reward_block', 'app_icons', 'set_app_icon', 'reset_app_icon', 'app_banners', 'save_banners', 'app_update', 'save_update', 'game_config', 'game_save', 'game_next'];
 
 function allowed(who, action) {
   if (who.role === 'master') return true;
@@ -774,6 +774,23 @@ async function handle(body, who) {
 
   // ---------- app icons (owner only): custom pictures for places in the app ----------
   // ---------- banners (owner only): home page and audio room, turn one after another ----------
+  // ---------- mini games (free chips) ----------
+  if (a === 'game_config') {
+    return Object.assign({ ok: true }, await require('./_game.js').adminConfig(db));
+  }
+  if (a === 'game_save') {
+    try {
+      const cfg = await require('./_game.js').adminSave(db, body);
+      return { ok: true, config: cfg };
+    } catch (e) { return { status: 400, error: e.message }; }
+  }
+  if (a === 'game_next') {
+    try {
+      const v = await require('./_game.js').adminNext(db, body);
+      return { ok: true, next: v };
+    } catch (e) { return { status: 400, error: e.message }; }
+  }
+
   if (a === 'app_update') {
     const u = (await val('app_update')) || {};
     return { ok: true, update: u };
@@ -1077,12 +1094,12 @@ var MENU_ALL = [
   ] },
   { id: 'engage', label: 'Engagement', items: [['rewards', 'Rewards', 'rewards'], ['store', 'Store', 'store']] },
   { id: 'finance', label: 'Finance', items: [['coins', 'Edit Coins', 'master'], ['tx', 'Transactions', 'tx'], ['plans', 'Salary Plan', 'salary'], ['salary', 'Salary Summary', 'salary']] },
-  { id: 'system', label: 'System', items: [['icons', 'App Icons', 'master'], ['banners', 'Banners', 'master'], ['appupdate', 'App Update', 'master'], ['team', 'Team Logins', 'master'], ['logout', 'Logout']] }
+  { id: 'system', label: 'System', items: [['icons', 'App Icons', 'master'], ['banners', 'Banners', 'master'], ['appupdate', 'App Update', 'master'], ['games', 'Game Control', 'master'], ['team', 'Team Logins', 'master'], ['logout', 'Logout']] }
 ];
 var MENU = MENU_ALL;
 var TITLES = { dashboard: 'Dashboard', users: 'Users', live: 'Live', hosts: 'Hosts', agencies: 'Agencies',
   traders: 'Coin Traders', rewards: 'Rewards', store: 'Store', plans: 'Salary Plan', salary: 'Salary Summary', coins: 'Edit Coins', tx: 'Transactions',
-  team: 'Team Logins', icons: 'App Icons', banners: 'Banners', appupdate: 'App Update', myagency: 'My Agency', mycoins: 'My Coins', livecontrol: 'Live Control', reports: 'Reports' };
+  team: 'Team Logins', icons: 'App Icons', banners: 'Banners', appupdate: 'App Update', games: 'Game Control', myagency: 'My Agency', mycoins: 'My Coins', livecontrol: 'Live Control', reports: 'Reports' };
 function buildMenu() {
   if (ME.role === 'agency') { MENU = [{ id: 'myagency', label: 'My Agency', icon: '&#127970;' }, { id: 'logout', label: 'Logout', icon: '&#10162;' }]; return 'myagency'; }
   if (ME.role === 'reseller') { MENU = [{ id: 'mycoins', label: 'My Coins', icon: '&#129689;' }, { id: 'logout', label: 'Logout', icon: '&#10162;' }]; return 'mycoins'; }
@@ -1219,7 +1236,7 @@ function go(page) {
   $('main').innerHTML = '<div class="load">Loading...</div>';
   var f = { dashboard: pDashboard, users: pUsers, live: pLive, hosts: pHosts, agencies: pAgencies,
     traders: pTraders, rewards: pRewards, store: pStore, plans: pPlans, salary: pSalary, coins: pCoins, tx: pTx,
-    team: pTeam, icons: pIcons, banners: pBanners, appupdate: pAppUpdate, myagency: pMyAgency, mycoins: pMyCoins, livecontrol: pLiveControl, reports: pReports }[page];
+    team: pTeam, icons: pIcons, banners: pBanners, appupdate: pAppUpdate, games: pGames, myagency: pMyAgency, mycoins: pMyCoins, livecontrol: pLiveControl, reports: pReports }[page];
   if (!f) { $('main').innerHTML = '<div class="card empty">Page not found</div>'; return; }
   f().catch(function (e) { $('main').innerHTML = '<div class="card empty">' + esc(e.message) + '</div>'; });
 }
@@ -1866,6 +1883,142 @@ function reportDone(id) {
 
 // ---------- banners ----------
 var BANNERS = [];
+
+// ---------- game control (free chips only) ----------
+var GC = null, GUP = null;
+function gIcon(v, size) {
+  size = size || 40;
+  if (v && v.indexOf('https://') === 0) {
+    if (/\\.svga(\\?|$)/i.test(v) || v.indexOf('svga') > 0) return '<span class="pill" style="display:inline-block;width:' + size + 'px;text-align:center">SVGA</span>';
+    return '<img src="' + esc(v) + '" style="width:' + size + 'px;height:' + size + 'px;object-fit:contain;border-radius:8px">';
+  }
+  return '<span style="font-size:' + Math.round(size * 0.8) + 'px">' + esc(v || '') + '</span>';
+}
+function gSel(id, val, opts) {
+  var h = '<select id="' + id + '">';
+  opts.forEach(function (o) { h += '<option value="' + o[0] + '"' + (String(o[0]) === String(val) ? ' selected' : '') + '>' + esc(o[1]) + '</option>'; });
+  return h + '</select>';
+}
+var LEVELS = [['low', 'Low (players win less)'], ['mid', 'Mid'], ['high', 'High (players win more)']];
+var FREQS = [['high', 'Often'], ['mid', 'Sometimes'], ['low', 'Rarely']];
+function pGames() {
+  return api('game_config').then(function (d) {
+    GC = d;
+    var g = d.greedy, t = d.teenpatti, st = d.stats || {};
+    function stat(name, k) { var x = st[k] || {}; return '<tr><td>' + name + '</td><td>' + num(x.plays || 0) + '</td><td>' + num(x.bets || 0) + '</td><td>' + num(x.wins || 0) + '</td></tr>'; }
+    var h = '<div class="card"><h2>Game Control</h2><div class="sub">Games use free chips only. Chips are given free every day; they cannot be bought and never turn into coins or income.</div>' +
+      '<div style="display:flex;gap:8px;align-items:center">Free chips every day <input id="gdaily" inputmode="numeric" style="width:120px" value="' + d.daily + '">' +
+      '<button class="btn g sm" onclick="gSaveDaily()">Save</button></div></div>';
+    // ---- greedy ----
+    h += '<div class="card"><h2>Greedy</h2>' +
+      '<div class="acts" style="flex-wrap:wrap;gap:12px;align-items:center">' +
+      '<label><input type="checkbox" id="g_on" style="width:auto"' + (g.on ? ' checked' : '') + '> Game on</label>' +
+      '<span>Round seconds <input id="g_sec" inputmode="numeric" style="width:70px" value="' + g.roundSec + '"></span>' +
+      '<span>Win level ' + gSel('g_level', g.level, LEVELS) + '</span></div>' +
+      '<div style="margin:12px 0;display:flex;gap:10px;align-items:center">Center picture ' + (g.center ? gIcon(g.center, 48) : '<span class="pill">Lion (normal)</span>') +
+      ' <button class="btn l sm" onclick="gUpload(\\'greedy\\',\\'center\\',-1)">Upload</button>' +
+      (g.center ? ' <button class="btn l sm" onclick="gClear(\\'greedy\\',\\'center\\',-1)">Reset</button>' : '') + '</div>' +
+      '<div class="wrap"><table class="tbl"><tr><th>#</th><th>Icon</th><th>Name</th><th>Times (x)</th><th>Can win</th><th>How often</th><th></th></tr>';
+    g.items.forEach(function (it, i) {
+      h += '<tr><td>' + (i + 1) + '</td><td>' + gIcon(it.icon) + '</td>' +
+        '<td><input id="gi_name' + i + '" style="width:100px" value="' + esc(it.name) + '"></td>' +
+        '<td><input id="gi_mult' + i + '" inputmode="decimal" style="width:70px" value="' + it.mult + '"></td>' +
+        '<td><input type="checkbox" id="gi_on' + i + '" style="width:auto"' + (it.on ? ' checked' : '') + '></td>' +
+        '<td>' + gSel('gi_freq' + i, it.freq, FREQS) + '</td>' +
+        '<td><button class="btn l sm" onclick="gUpload(\\'greedy\\',\\'item\\',' + i + ')">Icon</button></td></tr>';
+    });
+    h += '</table></div><button class="btn g" style="margin-top:12px" onclick="gSave(\\'greedy\\')">Save Greedy</button>' +
+      '<div style="margin-top:16px;padding-top:12px;border-top:1px solid #eee;display:flex;gap:8px;align-items:center;flex-wrap:wrap"><b>Next result</b> ' +
+      gSel('g_next', g.next, [[-1, 'Auto']].concat(g.items.map(function (it, i) { return [i, it.name + ' x' + it.mult]; }))) +
+      ' <button class="btn r sm" onclick="gNext(\\'greedy\\')">Set</button><span class="sub" style="margin:0">One round only, then back to Auto</span></div></div>';
+    // ---- teen patti ----
+    h += '<div class="card"><h2>Teen Patti</h2>' +
+      '<div class="acts" style="flex-wrap:wrap;gap:12px;align-items:center">' +
+      '<label><input type="checkbox" id="t_on" style="width:auto"' + (t.on ? ' checked' : '') + '> Game on</label>' +
+      '<span>Round seconds <input id="t_sec" inputmode="numeric" style="width:70px" value="' + t.roundSec + '"></span>' +
+      '<span>Win level ' + gSel('t_level', t.level, LEVELS) + '</span>' +
+      '<span>Pays (x) <input id="t_mult" inputmode="decimal" style="width:70px" value="' + t.mult + '"></span></div>' +
+      '<div style="margin:12px 0;display:flex;gap:10px;align-items:center">Card back ' + (t.cardBack ? gIcon(t.cardBack, 48) : '<span class="pill">AT (normal)</span>') +
+      ' <button class="btn l sm" onclick="gUpload(\\'teenpatti\\',\\'cardBack\\',-1)">Upload</button>' +
+      (t.cardBack ? ' <button class="btn l sm" onclick="gClear(\\'teenpatti\\',\\'cardBack\\',-1)">Reset</button>' : '') + '</div>' +
+      '<div class="wrap"><table class="tbl"><tr><th>Seat</th><th>Picture</th><th>How often it wins</th><th></th></tr>';
+    t.seats.forEach(function (s, i) {
+      h += '<tr><td><b>' + s.name + '</b></td><td>' + (s.icon ? gIcon(s.icon) : '<span class="pill">Letter</span>') + '</td>' +
+        '<td>' + gSel('ts_freq' + i, s.freq, FREQS) + '</td>' +
+        '<td><button class="btn l sm" onclick="gUpload(\\'teenpatti\\',\\'seat\\',' + i + ')">Picture</button>' +
+        (s.icon ? ' <button class="btn l sm" onclick="gClear(\\'teenpatti\\',\\'seat\\',' + i + ')">Reset</button>' : '') + '</td></tr>';
+    });
+    h += '</table></div><button class="btn g" style="margin-top:12px" onclick="gSave(\\'teenpatti\\')">Save Teen Patti</button>' +
+      '<div style="margin-top:16px;padding-top:12px;border-top:1px solid #eee;display:flex;gap:8px;align-items:center;flex-wrap:wrap"><b>Next result</b> ' +
+      gSel('t_next', t.next, [[-1, 'Auto'], [0, 'Seat A'], [1, 'Seat B'], [2, 'Seat C']]) +
+      ' <button class="btn r sm" onclick="gNext(\\'teenpatti\\')">Set</button><span class="sub" style="margin:0">One round only, then back to Auto</span></div></div>';
+    // ---- stats ----
+    h += '<div class="card"><h2>Today (' + esc(d.day) + ')</h2><div class="wrap"><table class="tbl"><tr><th>Game</th><th>Plays</th><th>Chips played</th><th>Chips won</th></tr>' +
+      stat('Greedy', 'greedy') + stat('Teen Patti', 'teenpatti') + '</table></div></div>';
+    h += '<div class="card"><h2>Top players this week</h2>';
+    if (!d.top.length) h += '<div class="empty">No players yet</div>';
+    else {
+      h += '<div class="wrap"><table class="tbl"><tr><th>#</th><th>Name</th><th>ID</th><th>Chips won</th></tr>';
+      d.top.forEach(function (p, i) { h += '<tr><td>' + (i + 1) + '</td><td>' + esc(p.name) + '</td><td>' + esc(p.shortId) + '</td><td>' + num(p.win) + '</td></tr>'; });
+      h += '</table></div>';
+    }
+    h += '</div>';
+    if (d.log && d.log.length) {
+      h += '<div class="card"><h2>Next result used</h2><div class="wrap"><table class="tbl"><tr><th>Game</th><th>Result</th><th>When</th></tr>';
+      d.log.forEach(function (l) {
+        var nm = l.game === 'greedy' ? (g.items[l.win] ? g.items[l.win].name : l.win) : ('Seat ' + ['A', 'B', 'C'][l.win]);
+        h += '<tr><td>' + esc(l.game) + '</td><td>' + esc(String(nm)) + '</td><td>' + esc(when(l.ts)) + '</td></tr>';
+      });
+      h += '</table></div></div>';
+    }
+    h += '<input type="file" id="g_file" accept=".png,.webp,.jpg,.jpeg,.svga" style="display:none" onchange="gFile(this)">';
+    $('main').innerHTML = h;
+  });
+}
+function gSaveDaily() {
+  api('game_save', { daily: $('gdaily').value }).then(function () { toast('Saved'); }).catch(function (e) { toast(e.message); });
+}
+function gCollect(game) {
+  if (game === 'greedy') {
+    var items = GC.greedy.items.map(function (it, i) {
+      return { name: $('gi_name' + i).value, icon: it.icon, mult: parseFloat($('gi_mult' + i).value), on: $('gi_on' + i).checked, freq: $('gi_freq' + i).value };
+    });
+    return { on: $('g_on').checked, roundSec: parseInt($('g_sec').value, 10), level: $('g_level').value, center: GC.greedy.center, items: items };
+  }
+  var seats = GC.teenpatti.seats.map(function (s, i) { return { name: s.name, icon: s.icon, freq: $('ts_freq' + i).value }; });
+  return { on: $('t_on').checked, roundSec: parseInt($('t_sec').value, 10), level: $('t_level').value, mult: parseFloat($('t_mult').value), cardBack: GC.teenpatti.cardBack, seats: seats };
+}
+function gSave(game) {
+  api('game_save', { game: game, config: gCollect(game) }).then(function () { toast('Saved'); go('games'); }).catch(function (e) { toast(e.message); });
+}
+function gNext(game) {
+  var v = parseInt($(game === 'greedy' ? 'g_next' : 't_next').value, 10);
+  api('game_next', { game: game, idx: v }).then(function (d) { toast(d.next >= 0 ? 'Next round is set' : 'Back to Auto'); }).catch(function (e) { toast(e.message); });
+}
+function gUpload(game, what, i) { GUP = { game: game, what: what, i: i }; $('g_file').value = ''; $('g_file').click(); }
+function gApply(url) {
+  var cfg = gCollect(GUP.game);
+  if (GUP.what === 'center') cfg.center = url;
+  else if (GUP.what === 'cardBack') cfg.cardBack = url;
+  else if (GUP.what === 'item') cfg.items[GUP.i].icon = url || GC.greedy.items[GUP.i].icon;
+  else if (GUP.what === 'seat') cfg.seats[GUP.i].icon = url;
+  return api('game_save', { game: GUP.game, config: cfg }).then(function () { toast('Saved'); go('games'); });
+}
+function gClear(game, what, i) { GUP = { game: game, what: what, i: i }; gApply('').catch(function (e) { toast(e.message); }); }
+function gFile(inp) {
+  var f = inp.files && inp.files[0];
+  if (!f || !GUP) return;
+  if (!/\\.(png|webp|jpg|jpeg|svga)$/i.test(f.name)) { toast('Only PNG, WEBP, JPG or SVGA'); return; }
+  if (f.size > 3000000) { toast('File is too big (max 3 MB)'); return; }
+  var r = new FileReader();
+  toast('Uploading...');
+  r.onload = function () {
+    api('upload_asset', { name: f.name, data: String(r.result) }).then(function (d) { return gApply(d.url); })
+      .catch(function (e) { toast(e.message); });
+  };
+  r.readAsDataURL(f);
+}
+
 var UPD = {};
 function pAppUpdate() {
   return api('app_update').then(function (d) {
