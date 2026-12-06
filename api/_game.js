@@ -2,7 +2,7 @@
 // Game chips are given free every day. They cannot be bought, and they never turn into coins or income.
 // Not a route (file name starts with _): used by coins.js (app) and admin.js (dashboard).
 
-const SHOW_SEC = 8;           // seconds the result stays on screen after betting closes
+const SHOW_SEC = 12;           // seconds the result stays on screen after betting closes
 const BETS = [100, 500, 1000, 10000, 100000];
 const FREQ = { high: 3, mid: 2, low: 1 };
 
