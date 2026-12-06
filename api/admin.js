@@ -1936,7 +1936,8 @@ function pGames() {
       (g.center ? ' <button class="btn l sm" onclick="gClear(\\'greedy\\',\\'center\\',-1)">Reset</button>' : '') + '</div>' +
       '<div class="wrap"><table class="tbl"><tr><th>#</th><th>Icon</th><th>Name</th><th>Times (x)</th><th>Can win</th><th>How often</th><th></th></tr>';
     g.items.forEach(function (it, i) {
-      h += '<tr><td>' + (i + 1) + '</td><td>' + gIcon(it.icon) + '</td>' +
+      h += '<tr><td>' + (i + 1) + '</td><td style="text-align:center;cursor:pointer" onclick="gUpload(\\'greedy\\',\\'item\\',' + i + ')">' + gIcon(it.icon) +
+        '<br><span class="pill" style="font-size:11px">Change</span></td>' +
         '<td><input id="gi_name' + i + '" style="width:100px" value="' + esc(it.name) + '"></td>' +
         '<td><input id="gi_mult' + i + '" inputmode="decimal" style="width:70px" value="' + it.mult + '"></td>' +
         '<td><input type="checkbox" id="gi_on' + i + '" style="width:auto"' + (it.on ? ' checked' : '') + '></td>' +
@@ -1959,7 +1960,8 @@ function pGames() {
       (t.cardBack ? ' <button class="btn l sm" onclick="gClear(\\'teenpatti\\',\\'cardBack\\',-1)">Reset</button>' : '') + '</div>' +
       '<div class="wrap"><table class="tbl"><tr><th>Seat</th><th>Picture</th><th>How often it wins</th><th></th></tr>';
     t.seats.forEach(function (s, i) {
-      h += '<tr><td><b>' + s.name + '</b></td><td>' + (s.icon ? gIcon(s.icon) : '<span class="pill">Letter</span>') + '</td>' +
+      h += '<tr><td><b>' + s.name + '</b></td><td style="text-align:center;cursor:pointer" onclick="gUpload(\\'teenpatti\\',\\'seat\\',' + i + ')">' + (s.icon ? gIcon(s.icon) : '<span class="pill">Letter</span>') +
+        '<br><span class="pill" style="font-size:11px">Change</span></td>' +
         '<td>' + gSel('ts_freq' + i, s.freq, FREQS) + '</td>' +
         '<td><button class="btn l sm" onclick="gUpload(\\'teenpatti\\',\\'seat\\',' + i + ')">Picture</button>' +
         (s.icon ? ' <button class="btn l sm" onclick="gClear(\\'teenpatti\\',\\'seat\\',' + i + ')">Reset</button>' : '') + '</td></tr>';
