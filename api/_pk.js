@@ -57,6 +57,18 @@ async function settleMatch(db, m) {
   return m;
 }
 
+// hosts that are really in a PK now (old finished matches are cleared here)
+async function busyMap(db) {
+  const raw = (await db.ref('pk_now').once('value')).val() || {};
+  const out = {};
+  for (const u of Object.keys(raw)) {
+    let m = await currentMatch(db, u);
+    if (m) m = await settleMatch(db, m);
+    if (m) out[u] = true;
+  }
+  return out;
+}
+
 async function topOf(db, id, side) {
   const all = (await db.ref('pk_matches/' + id + '/gifters/' + side).once('value')).val() || {};
   const ids = Object.keys(all).sort((x, y) => all[y] - all[x]).slice(0, 3);
@@ -116,7 +128,7 @@ async function appAction(db, admin, uid, body) {
   if (body.action === 'pk_hosts') {
     if (!cfg.on) return { status: 400, json: { error: 'PK is off now' } };
     const all = (await db.ref('live_hosts').once('value')).val() || {};
-    const busy = (await db.ref('pk_now').once('value')).val() || {};
+    const busy = await busyMap(db);
     const ids = Object.keys(all).filter((u) => u !== uid && all[u] && all[u].type !== 'audio' && !busy[u]).slice(0, 50);
     const list = await Promise.all(ids.map(async (u) => ({
       uid: u,
@@ -129,18 +141,18 @@ async function appAction(db, admin, uid, body) {
   if (body.action === 'pk_invite') {
     if (!cfg.on) return { status: 400, json: { error: 'PK is off now' } };
     if (!(await isVideoLive(db, uid))) return { status: 400, json: { error: 'Go video live first' } };
-    if (await currentMatch(db, uid)) return { status: 400, json: { error: 'You are already in a PK' } };
+    { let mine = await currentMatch(db, uid); if (mine) mine = await settleMatch(db, mine); if (mine) return { status: 400, json: { error: 'You are already in a PK' } }; }
     let target = okId(body.toHostId) ? body.toHostId : '';
     if (body.random) {
       const all = (await db.ref('live_hosts').once('value')).val() || {};
-      const busy = (await db.ref('pk_now').once('value')).val() || {};
+      const busy = await busyMap(db);
       const free = Object.keys(all).filter((u) => u !== uid && all[u] && all[u].type !== 'audio' && !busy[u]);
       if (!free.length) return { status: 404, json: { error: 'No free host right now. Try again soon.' } };
       target = free[Math.floor(Math.random() * free.length)];
     }
     if (!target || target === uid) return { status: 400, json: { error: 'Pick a host' } };
     if (!(await isVideoLive(db, target))) return { status: 400, json: { error: 'That host is not live' } };
-    if (await currentMatch(db, target)) return { status: 400, json: { error: 'That host is in a PK' } };
+    { let tm = await currentMatch(db, target); if (tm) tm = await settleMatch(db, tm); if (tm) return { status: 400, json: { error: 'That host is in a PK' } }; }
     await db.ref('pk_invites/' + target).set({ from: uid, ts: admin.database.ServerValue.TIMESTAMP });
     return { status: 200, json: { ok: true, name: await nameOf(db, target) } };
   }
@@ -155,7 +167,11 @@ async function appAction(db, admin, uid, body) {
     }
     const from = inv.from;
     if (!(await isVideoLive(db, from)) || !(await isVideoLive(db, uid))) return { status: 400, json: { error: 'The other host is not live' } };
-    if ((await currentMatch(db, from)) || (await currentMatch(db, uid))) return { status: 400, json: { error: 'Already in a PK' } };
+    for (const who of [from, uid]) {
+      let x = await currentMatch(db, who);
+      if (x) x = await settleMatch(db, x);
+      if (x) return { status: 400, json: { error: 'Already in a PK' } };
+    }
     const now = Date.now();
     const ref = db.ref('pk_matches').push();
     const m = { a: from, b: uid, scoreA: 0, scoreB: 0, startAt: now + COUNTDOWN_MS, endAt: now + COUNTDOWN_MS + cfg.minutes * 60000, ts: now };
