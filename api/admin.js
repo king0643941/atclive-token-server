@@ -154,6 +154,7 @@ const PERM_OF = {
   rewards: 'rewards', save_reward: 'rewards', set_reward_block: 'rewards',
   store_items: 'store', store_save: 'store', store_delete: 'store', store_give: 'store',
   store_take: 'store', user_items: 'store', upload_asset: 'store',
+  gift_list: 'store', gift_save: 'store', gift_delete: 'store', max_seats: 'users',
   salary_plans: 'salary', salary_save: 'salary', salary_summary: 'salary', salary_pay: 'salary',
 };
 const ROLE_ACTIONS = {
@@ -193,7 +194,7 @@ async function whoIs(body) {
   return { role: st.role, key, uid: st.uid, name: st.name || '', perms: cleanPerms(st.perms), agencyCode: st.agencyCode || '' };
 }
 
-const ICON_KEYS = ["logo", "nav_home", "nav_live", "nav_golive", "nav_message", "nav_me", "top_search", "top_ranking", "menu_agency", "menu_wallet", "menu_transfer", "menu_rewards", "menu_shop", "menu_analytics", "menu_level", "menu_ranking", "menu_invite", "menu_host", "menu_help", "menu_recharge", "menu_history", "menu_cp", "menu_posts", "menu_game", "live_chat", "live_game", "live_join", "live_gift", "live_more", "room_chat", "room_mic", "room_mic_off", "room_people", "room_gift", "room_youtube", "room_more"];
+const ICON_KEYS = ["logo", "nav_home", "nav_live", "nav_golive", "nav_message", "nav_me", "top_search", "top_ranking", "menu_agency", "menu_wallet", "menu_transfer", "menu_rewards", "menu_shop", "menu_analytics", "menu_level", "menu_ranking", "menu_invite", "menu_host", "menu_help", "menu_recharge", "menu_history", "menu_cp", "menu_posts", "menu_game", "live_chat", "live_game", "live_join", "live_gift", "live_more", "live_seats", "live_mini", "room_chat", "room_mic", "room_mic_off", "room_people", "room_gift", "room_youtube", "room_more"];
 
 // only the owner (master dashboard) may create, remove or change coins and money settings
 const MASTER_ONLY = ['add_coins', 'set_coins', 'remove_agency', 'salary_save', 'salary_pay', 'day_minutes_save',
@@ -574,7 +575,7 @@ async function handle(body, who) {
     const [cfg, perms, all] = await Promise.all([val('live_config'), val('live_perms'), loadAll()]);
     const c = cfg || {};
     const list = Object.keys(perms || {}).filter((u) => perms[u] === true).map((u) => person(all, u));
-    return { ok: true, audio: c.audio !== false, video: c.video !== false, videoCallLevel: Number.isInteger(c.videoCallLevel) ? c.videoCallLevel : 5, users: list };
+    return { ok: true, audio: c.audio !== false, video: c.video !== false, videoCallLevel: Number.isInteger(c.videoCallLevel) ? c.videoCallLevel : 5, maxSeats: [2, 4, 6, 9].indexOf(c.maxSeats) >= 0 ? c.maxSeats : 9, users: list };
   }
 
   if (a === 'pk_config') {
@@ -584,6 +585,13 @@ async function handle(body, who) {
     try {
       return { ok: true, config: await require('./_pk.js').adminSave(db, body) };
     } catch (e) { return { status: 400, error: e.message }; }
+  }
+
+  if (a === 'max_seats') {
+    const n = parseInt(body.seats, 10);
+    if ([2, 4, 6, 9].indexOf(n) < 0) return { status: 400, error: 'Seats must be 2, 4, 6 or 9' };
+    await db.ref('live_config/maxSeats').set(n);
+    return { ok: true, seats: n };
   }
 
   if (a === 'video_call_level') {
@@ -888,6 +896,48 @@ async function handle(body, who) {
     return { ok: true, url: 'https://atclive-token-server.vercel.app/api/asset?k=' + key };
   }
 
+  // ----- gifts: name, price, picture, SVGA animation (app reads gift_config) -----
+  if (a === 'gift_list') {
+    let raw = (await val('gift_config')) || {};
+    if (!Object.keys(raw).length) {
+      // first time: start from the 5 old gifts so nothing disappears in the app
+      const old = [['\u2764\ufe0f', 'Heart', 10], ['\ud83c\udf39', 'Rose', 20], ['\u2b50', 'Star', 50], ['\ud83c\udf81', 'Gift Box', 100], ['\ud83d\udc51', 'Crown', 200]];
+      raw = {};
+      old.forEach((g, i) => { raw['g' + i] = { emoji: g[0], name: g[1], price: g[2], icon: '', anim: '', on: true, order: i }; });
+      await db.ref('gift_config').set(raw);
+    }
+    const list = Object.keys(raw).map((id) => Object.assign({ id }, raw[id]))
+      .sort((x, y) => num(x.order) - num(y.order) || num(x.price) - num(y.price));
+    return { ok: true, gifts: list };
+  }
+
+  if (a === 'gift_save') {
+    const g = body.gift || {};
+    const name = cleanText(g.name, 30);
+    const emoji = cleanText(g.emoji, 8);
+    const price = parseInt(g.price, 10);
+    const icon = typeof g.icon === 'string' ? g.icon.trim().slice(0, 500) : '';
+    const anim = typeof g.anim === 'string' ? g.anim.trim().slice(0, 500) : '';
+    const order = parseInt(g.order, 10);
+    if (!name) return { status: 400, error: 'Enter a gift name' };
+    if (!(price >= 1 && price <= 1000000000)) return { status: 400, error: 'Price must be 1 or more' };
+    if (icon && !/^https:\/\//.test(icon)) return { status: 400, error: 'Picture link must start with https://' };
+    if (anim && !/^https:\/\//.test(anim)) return { status: 400, error: 'Animation link must start with https://' };
+    const id = typeof g.id === 'string' && /^[A-Za-z0-9_-]{1,40}$/.test(g.id) ? g.id : db.ref('gift_config').push().key;
+    await db.ref('gift_config/' + id).set({
+      name, emoji, price, icon, anim, on: g.on !== false, order: Number.isFinite(order) ? order : 999,
+      ts: admin.database.ServerValue.TIMESTAMP,
+    });
+    return { ok: true, id };
+  }
+
+  if (a === 'gift_delete') {
+    const id = String(body.id || '');
+    if (!/^[A-Za-z0-9_-]{1,40}$/.test(id)) return { status: 400, error: 'Bad gift' };
+    await db.ref('gift_config/' + id).remove();
+    return { ok: true };
+  }
+
   if (a === 'store_save') {
     const it = body.item || {};
     const type = ['frame', 'entry', 'vip'].indexOf(it.type) >= 0 ? it.type : 'frame';
@@ -1109,14 +1159,14 @@ var MENU_ALL = [
   { id: 'users', label: 'User Management', items: [
     ['users', 'Users', 'users'], ['live', 'Live', 'users'], ['livecontrol', 'Live Control', 'users'], ['reports', 'Reports', 'users'], ['hosts', 'Hosts', 'users'], ['agencies', 'Agencies', 'agencies'], ['traders', 'Coin Traders', 'traders']
   ] },
-  { id: 'engage', label: 'Engagement', items: [['rewards', 'Rewards', 'rewards'], ['store', 'Store', 'store']] },
+  { id: 'engage', label: 'Engagement', items: [['rewards', 'Rewards', 'rewards'], ['store', 'Store', 'store'], ['gifts', 'Gifts', 'store']] },
   { id: 'finance', label: 'Finance', items: [['coins', 'Edit Coins', 'master'], ['tx', 'Transactions', 'tx'], ['plans', 'Salary Plan', 'salary'], ['salary', 'Salary Summary', 'salary']] },
   { id: 'system', label: 'System', items: [['icons', 'App Icons', 'master'], ['banners', 'Banners', 'master'], ['appupdate', 'App Update', 'master'], ['games', 'Game Control', 'master'], ['team', 'Team Logins', 'master'], ['logout', 'Logout']] }
 ];
 var MENU = MENU_ALL;
 var TITLES = { dashboard: 'Dashboard', users: 'Users', live: 'Live', hosts: 'Hosts', agencies: 'Agencies',
   traders: 'Coin Traders', rewards: 'Rewards', store: 'Store', plans: 'Salary Plan', salary: 'Salary Summary', coins: 'Edit Coins', tx: 'Transactions',
-  team: 'Team Logins', icons: 'App Icons', banners: 'Banners', appupdate: 'App Update', games: 'Game Control', myagency: 'My Agency', mycoins: 'My Coins', livecontrol: 'Live Control', reports: 'Reports' };
+  team: 'Team Logins', icons: 'App Icons', banners: 'Banners', appupdate: 'App Update', games: 'Game Control', myagency: 'My Agency', mycoins: 'My Coins', livecontrol: 'Live Control', reports: 'Reports', gifts: 'Gifts' };
 function buildMenu() {
   if (ME.role === 'agency') { MENU = [{ id: 'myagency', label: 'My Agency', icon: '&#127970;' }, { id: 'logout', label: 'Logout', icon: '&#10162;' }]; return 'myagency'; }
   if (ME.role === 'reseller') { MENU = [{ id: 'mycoins', label: 'My Coins', icon: '&#129689;' }, { id: 'logout', label: 'Logout', icon: '&#10162;' }]; return 'mycoins'; }
@@ -1253,7 +1303,7 @@ function go(page) {
   $('main').innerHTML = '<div class="load">Loading...</div>';
   var f = { dashboard: pDashboard, users: pUsers, live: pLive, hosts: pHosts, agencies: pAgencies,
     traders: pTraders, rewards: pRewards, store: pStore, plans: pPlans, salary: pSalary, coins: pCoins, tx: pTx,
-    team: pTeam, icons: pIcons, banners: pBanners, appupdate: pAppUpdate, games: pGames, myagency: pMyAgency, mycoins: pMyCoins, livecontrol: pLiveControl, reports: pReports }[page];
+    team: pTeam, icons: pIcons, banners: pBanners, appupdate: pAppUpdate, games: pGames, myagency: pMyAgency, mycoins: pMyCoins, livecontrol: pLiveControl, reports: pReports, gifts: pGifts }[page];
   if (!f) { $('main').innerHTML = '<div class="card empty">Page not found</div>'; return; }
   f().catch(function (e) { $('main').innerHTML = '<div class="card empty">' + esc(e.message) + '</div>'; });
 }
@@ -1423,6 +1473,10 @@ function pLiveControl() {
       'Levels: Lv 2 = 10,000 coins sent in gifts, Lv 3 = 50,000, Lv 4 = 200,000, Lv 5 = 500,000, Lv 6 = 1M, Lv 7 = 2M, Lv 8 = 5M, Lv 9 = 10M, Lv 10 = 20M.</div>' +
       '<div style="display:flex;gap:8px;align-items:center">From Lv <input id="vclv" inputmode="numeric" style="width:80px" value="' + d.videoCallLevel + '">' +
       '<button class="btn g sm" style="margin-left:auto" onclick="saveVcLevel()">Save</button></div></div>' +
+      '<div class="card"><h2>Multi guest seats</h2><div class="sub">Most seats a video host can open (host + guests). More seats use more video data.</div>' +
+      '<div class="bar" style="margin:0">' + [2, 4, 6, 9].map(function (n) {
+        return '<button class="btn ' + (d.maxSeats === n ? '' : 'l') + ' sm" onclick="saveMaxSeats(' + n + ')">' + n + ' seats</button>';
+      }).join('') + '</div></div>' +
       '<div class="card" id="pkcard"><div class="empty">Loading PK...</div></div>';
     h += '<div class="card"><h2>Video live permission</h2><div class="sub">This ID can go video live without being a host</div>' +
       '<div class="form"><input id="lp_id" data-id="1" inputmode="numeric" placeholder="Type user ID"></div>' +
@@ -1458,6 +1512,10 @@ function loadPk() {
 }
 function savePk() {
   api('pk_save', { on: $('pk_on').checked, minutes: $('pk_min').value }).then(function () { toast('PK saved'); loadPk(); })
+    .catch(function (e) { toast(e.message); });
+}
+function saveMaxSeats(n) {
+  api('max_seats', { seats: n }).then(function (d) { toast('Up to ' + d.seats + ' seats'); go('livecontrol'); })
     .catch(function (e) { toast(e.message); });
 }
 function saveVcLevel() {
@@ -1643,6 +1701,113 @@ function checkBalance() {}
 var TX_NAMES = { transfer: 'Trader transfer', admin_add: 'Owner added', admin_remove: 'Owner removed',
   reward_daily: 'Daily check-in reward', reward_live: 'Video live reward', reward_live_audio: 'Audio live reward', salary: 'Salary',
   store_buy: 'Store purchase', store_gift: 'Store item given free' };
+
+// ---------- gifts ----------
+var GLIST = [], GEDIT = null;
+function giftPic(g, size) {
+  size = size || 44;
+  if (g.icon && !isSvga(g.icon)) return '<img src="' + esc(g.icon) + '" style="width:' + size + 'px;height:' + size + 'px;border-radius:12px;object-fit:contain;flex-shrink:0;background:#f4f0ff">';
+  if (g.icon || g.anim) return '<div class="ico" style="width:' + size + 'px;height:' + size + 'px;background:#7b2ff7;color:#fff;box-shadow:none;font-size:11px;font-weight:700">SVGA</div>';
+  return '<div class="ico" style="width:' + size + 'px;height:' + size + 'px;background:#fde8f0;box-shadow:none;font-size:22px">' + (esc(g.emoji) || '&#127873;') + '</div>';
+}
+function pGifts() {
+  return api('gift_list').then(function (d) {
+    GLIST = d.gifts || [];
+    drawGifts();
+  });
+}
+function drawGifts() {
+  var e = GEDIT || { name: '', emoji: '', price: '', icon: '', anim: '', on: true, order: GLIST.length };
+  var h = '<div class="card"><h2>' + (e.id ? 'Edit gift' : 'Add gift') + '</h2><div class="sub">Users send these in video live and audio rooms. Price changes work right away, no app update needed.</div><div class="form">' +
+    '<div style="display:grid;grid-template-columns:2fr 1fr;gap:8px"><div><label>Name</label><input id="gf_name" value="' + esc(e.name) + '" placeholder="Castle"></div>' +
+    '<div><label>Emoji (optional)</label><input id="gf_emoji" value="' + esc(e.emoji) + '" placeholder="&#127984;"></div></div>' +
+    '<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px"><div><label>Price (coins)</label><input id="gf_price" inputmode="numeric" value="' + esc(e.price) + '" placeholder="1000000"></div>' +
+    '<div><label>Order in list</label><input id="gf_order" inputmode="numeric" value="' + esc(e.order) + '" placeholder="0"></div></div>' +
+    '<label>Icon in the gift list (.png, .webp or .svga)</label>' +
+    '<div style="display:flex;gap:8px;align-items:center"><input id="gf_icon" style="flex:1" value="' + esc(e.icon) + '" placeholder="https://... or upload a file" onchange="giftPrev()">' +
+    '<button class="btn sm" onclick="$(&quot;gf_ifile&quot;).click()">Upload</button>' +
+    '<input type="file" id="gf_ifile" accept=".svga,.png,.webp,.jpg,.jpeg,.gif" style="display:none" onchange="giftUpload(this,&quot;gf_icon&quot;)"></div>' +
+    '<label>Full screen animation when sent (.svga, optional)</label>' +
+    '<div style="display:flex;gap:8px;align-items:center"><input id="gf_anim" style="flex:1" value="' + esc(e.anim) + '" placeholder="https://... or upload a file" onchange="giftPrev()">' +
+    '<button class="btn sm" onclick="$(&quot;gf_afile&quot;).click()">Upload</button>' +
+    '<input type="file" id="gf_afile" accept=".svga" style="display:none" onchange="giftUpload(this,&quot;gf_anim&quot;)"></div>' +
+    '<div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:10px">' +
+    '<div><div style="font-size:12px;color:#8a8aa0;margin-bottom:4px">Icon</div><div id="gf_pi" style="width:110px;height:110px;border-radius:14px;background:#1a1030;overflow:hidden"></div></div>' +
+    '<div><div style="font-size:12px;color:#8a8aa0;margin-bottom:4px">Animation</div><div id="gf_pa" style="width:180px;height:180px;border-radius:14px;background:#1a1030;overflow:hidden"></div></div></div></div>' +
+    '<div style="display:flex;align-items:center;gap:10px;margin-top:12px"><span style="font-size:13px">Show in app</span>' +
+    '<label class="sw"><input type="checkbox" id="gf_on"' + (e.on !== false ? ' checked' : '') + '><span></span></label>' +
+    (e.id ? '<button class="btn l sm" style="margin-left:auto" onclick="giftCancel()">Cancel</button>' : '') +
+    '<button class="btn"' + (e.id ? '' : ' style="margin-left:auto"') + ' onclick="giftSave()">' + (e.id ? 'Save changes' : '+ Add gift') + '</button></div></div>';
+
+  h += '<div class="card"><h2>Gifts<span class="badge" style="background:#eeedfe;color:#4a3fb0">' + GLIST.length + '</span></h2><div style="height:10px"></div>';
+  if (!GLIST.length) h += '<div class="empty">No gifts yet</div>';
+  GLIST.forEach(function (g, i) {
+    h += '<div class="rank" style="' + (g.on === false ? 'opacity:.55' : '') + '">' + giftPic(g) +
+      '<div class="who"><div>' + esc((g.emoji ? g.emoji + ' ' : '') + g.name) + '</div><small>' + (g.anim ? 'Full screen animation' : 'No animation') + (g.on === false ? ' &middot; Hidden' : '') + '</small></div>' +
+      '<div style="text-align:right"><div class="amt" style="color:#d18a00">&#129689; ' + fmt(g.price) + '</div>' +
+      '<div class="acts" style="margin-top:4px"><button class="btn l sm" onclick="giftEdit(' + i + ')">Edit</button><button class="btn r sm" onclick="giftDel(' + i + ')">Delete</button></div></div></div>';
+  });
+  h += '</div>';
+  $('main').innerHTML = h;
+  giftPrev();
+}
+function giftShow(boxId, u) {
+  var box = $(boxId);
+  if (!box) return;
+  box.innerHTML = '';
+  if (u.indexOf('https://') !== 0) return;
+  if (!isSvga(u)) { box.innerHTML = '<img src="' + esc(u) + '" style="width:100%;height:100%;object-fit:contain">'; return; }
+  var inner = boxId + '_s';
+  box.innerHTML = '<div id="' + inner + '" style="width:100%;height:100%"></div>';
+  loadSvgaLib(function () {
+    try {
+      var player = new SVGA.Player('#' + inner), parser = new SVGA.Parser('#' + inner);
+      parser.load(u, function (item) { player.setVideoItem(item); player.startAnimation(); },
+        function () { box.innerHTML = '<div class="empty" style="color:#fff;font-size:12px">Could not play</div>'; });
+    } catch (err) { box.innerHTML = '<div class="empty" style="color:#fff;font-size:12px">Could not play</div>'; }
+  });
+}
+function giftPrev() {
+  giftShow('gf_pi', (($('gf_icon') || {}).value || '').trim());
+  giftShow('gf_pa', (($('gf_anim') || {}).value || '').trim());
+}
+function giftUpload(inp, field) {
+  var f = inp.files && inp.files[0];
+  if (!f) return;
+  if (f.size > 3000000) { toast('File is too big (max 3 MB)'); return; }
+  var r = new FileReader();
+  toast('Uploading...');
+  r.onload = function () {
+    api('upload_asset', { name: f.name, data: String(r.result) }).then(function (d) {
+      $(field).value = d.url;
+      GEDIT = giftRead();
+      toast('File uploaded');
+      giftPrev();
+    }).catch(function (err) { toast(err.message); });
+  };
+  r.readAsDataURL(f);
+}
+function giftRead() {
+  var e = GEDIT || {};
+  return { id: e.id, name: $('gf_name').value, emoji: $('gf_emoji').value, price: $('gf_price').value,
+    order: $('gf_order').value, icon: $('gf_icon').value.trim(), anim: $('gf_anim').value.trim(), on: $('gf_on').checked };
+}
+function giftEdit(i) { GEDIT = Object.assign({}, GLIST[i]); drawGifts(); window.scrollTo(0, 0); }
+function giftCancel() { GEDIT = null; drawGifts(); }
+function giftSave() {
+  var e = giftRead();
+  if (!e.name.trim()) { toast('Enter a gift name'); return; }
+  if (!(parseInt(e.price, 10) >= 1)) { toast('Enter a price'); return; }
+  api('gift_save', { gift: e }).then(function () { toast(e.id ? 'Gift saved' : 'Gift added'); GEDIT = null; go('gifts'); })
+    .catch(function (err) { toast(err.message); });
+}
+function giftDel(i) {
+  var g = GLIST[i];
+  ask('Delete the gift ' + g.name + '?', '', function () {
+    api('gift_delete', { id: g.id }).then(function () { toast('Gift deleted'); go('gifts'); })
+      .catch(function (e) { toast(e.message); });
+  });
+}
 
 // ---------- store ----------
 var SITEMS = [], SEDIT = null;
@@ -2202,7 +2367,7 @@ var ICON_GROUPS = [
   ["Bottom bar", [["nav_home", "Home", "&#127968;"], ["nav_live", "Live", "&#128250;"], ["nav_golive", "Go Live", "&#9654;"], ["nav_message", "Message", "&#128172;"], ["nav_me", "Me", "&#128100;"]]],
   ["Home top", [["top_search", "Search", "&#128269;"], ["top_ranking", "Ranking", "&#127942;"]]],
   ["Profile menu", [["menu_agency", "Agency", "img:agency"], ["menu_wallet", "Wallet", "img:wallet"], ["menu_transfer", "Transfer", "img:transfer"], ["menu_rewards", "Rewards", "img:rewards"], ["menu_shop", "Shop", "img:shop"], ["menu_analytics", "Analytics", "img:analytics"], ["menu_level", "Level", "img:level"], ["menu_ranking", "Ranking", "img:ranking"], ["menu_invite", "Invite", "img:invite"], ["menu_host", "Be host", "img:host"], ["menu_help", "Help", "img:help"], ["menu_recharge", "Recharge", "img:recharge"], ["menu_history", "History", "img:history"], ["menu_cp", "CP", "img:cp"], ["menu_posts", "Posts", "img:posts"], ["menu_game", "Game", "img:game"]]],
-  ["Video live room", [["live_chat", "Chat", "&#128172;"], ["live_game", "Game", "&#127918;"], ["live_join", "Join / Invite", "&#128101;"], ["live_gift", "Gift", "&#127873;"], ["live_more", "More", "&#8943;"]]],
+  ["Video live room", [["live_chat", "Chat", "&#128172;"], ["live_game", "Game", "&#127918;"], ["live_join", "Join / Invite", "&#128101;"], ["live_gift", "Gift", "&#127873;"], ["live_more", "More", "&#8943;"], ["live_seats", "Guest seats (host)", "&#9638;"], ["live_mini", "Minimize", "&#8211;"]]],
   ["Audio live room", [["room_chat", "Chat", "&#128172;"], ["room_mic", "Mic on", "&#127908;"], ["room_mic_off", "Mic off", "&#128263;"], ["room_people", "People", "&#128101;"], ["room_gift", "Gift", "&#127873;"], ["room_youtube", "YouTube", "&#9654;"], ["room_more", "More", "&#8943;"]]]
 ];
 var ICONS = {}, ICON_KEY = '';

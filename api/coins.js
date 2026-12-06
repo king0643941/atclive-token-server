@@ -195,6 +195,31 @@ function levelOf(spent) {
   return lv;
 }
 
+// ---------- gifts (owner edits them on the dashboard Gifts page) ----------
+// gift_config/<id> = { name, emoji, price, icon, anim, on, order }
+let GIFT_CACHE = null;
+let GIFT_AT = 0;
+function giftNum(v) { const n = Number(v); return Number.isFinite(n) ? n : 0; }
+async function giftList() {
+  if (GIFT_CACHE && Date.now() - GIFT_AT < 15000) return GIFT_CACHE;
+  const raw = (await db.ref('gift_config').once('value')).val();
+  let list;
+  if (raw && typeof raw === 'object' && Object.keys(raw).length) {
+    list = Object.keys(raw).map((id) => Object.assign({ id }, raw[id]))
+      .filter((g) => g && typeof g.name === 'string' && giftNum(g.price) > 0);
+  } else {
+    list = GIFTS.map((g, i) => ({
+      id: 'g' + i, name: g.label.split(' ').slice(1).join(' '), emoji: g.label.split(' ')[0],
+      price: g.price, icon: '', anim: '', on: true, order: i,
+    }));
+  }
+  list.sort((a, b) => giftNum(a.order) - giftNum(b.order) || giftNum(a.price) - giftNum(b.price));
+  GIFT_CACHE = list;
+  GIFT_AT = Date.now();
+  return list;
+}
+function giftLabel(g) { return (g.emoji ? g.emoji + ' ' : '') + g.name; }
+
 async function liveAccess(uid) {
   const [cfgSnap, permSnap, hostSnap, banSnap, spentSnap] = await Promise.all([
     db.ref('live_config').once('value'),
@@ -221,6 +246,7 @@ async function liveAccess(uid) {
     spent,
     nextLevelAt: level < LEVELS.length ? LEVELS[level] : 0,
     videoCallLevel: Number.isInteger(cfgSnapVal(cfgSnap).videoCallLevel) ? cfgSnapVal(cfgSnap).videoCallLevel : 5,
+    maxSeats: [2, 4, 6, 9].indexOf(cfg.maxSeats) >= 0 ? cfg.maxSeats : 9,
   };
 }
 
@@ -502,8 +528,22 @@ module.exports = async (req, res) => {
       });
     }
 
+    if (body.action === 'gifts') {
+      const list = (await giftList()).filter((g) => g.on !== false).map((g) => ({
+        id: g.id, name: g.name, emoji: g.emoji || '', price: giftNum(g.price), icon: g.icon || '', anim: g.anim || '',
+      }));
+      return res.status(200).json({ ok: true, gifts: list });
+    }
+
     if (body.action === 'gift') {
-      const gift = GIFTS[parseInt(body.giftIndex, 10)];
+      let gift = null;
+      if (typeof body.giftId === 'string' && body.giftId) {
+        const g = (await giftList()).find((x) => x.id === body.giftId && x.on !== false);
+        if (g) gift = { label: giftLabel(g), price: giftNum(g.price), icon: g.icon || '', anim: g.anim || '' };
+      } else {
+        const g = GIFTS[parseInt(body.giftIndex, 10)];
+        if (g) gift = { label: g.label, price: g.price, icon: '', anim: '' };
+      }
       const hostId = typeof body.hostId === 'string' ? body.hostId : '';
       if (!gift) return res.status(400).json({ error: 'bad gift' });
       if (!hostId || hostId === uid) {
@@ -523,13 +563,19 @@ module.exports = async (req, res) => {
         return res.status(402).json({ error: 'not enough coins' });
       }
       // show the gift in the live first, then save the totals together
-      if (roomId === hostId) {
-        await db.ref('live_gifts/' + hostId).push({
+      // video live: show it in the room (also when it goes to a guest on a seat)
+      if (roomId === hostId || body.video === true) {
+        const event = {
           name: cleanName(body.name),
           gift: gift.label,
           price: gift.price,
+          toUid: hostId,
           ts: admin.database.ServerValue.TIMESTAMP,
-        });
+        };
+        if (gift.icon) event.icon = gift.icon;
+        if (gift.anim) event.anim = gift.anim;
+        if (roomId !== hostId) event.to = cleanName(body.toName);
+        await db.ref('live_gifts/' + roomId).push(event);
       }
       const add = (cur) => (typeof cur === 'number' ? cur : 0) + gift.price;
       await Promise.all([
@@ -540,7 +586,7 @@ module.exports = async (req, res) => {
         db.ref('wallets/' + hostId + '/earned').transaction(add),
       ]);
       const coins = (await db.ref('wallets/' + uid + '/coins').once('value')).val() || 0;
-      return res.status(200).json({ ok: true, coins });
+      return res.status(200).json({ ok: true, coins, anim: gift.anim || '' });
     }
 
     if (body.action === 'transfer') {
