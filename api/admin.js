@@ -198,7 +198,8 @@ const ICON_KEYS = ["logo", "nav_home", "nav_live", "nav_golive", "nav_message", 
 
 // only the owner (master dashboard) may create, remove or change coins and money settings
 const MASTER_ONLY = ['add_coins', 'set_coins', 'remove_agency', 'salary_save', 'salary_pay', 'day_minutes_save',
-  'save_reward', 'set_reward_block', 'app_icons', 'set_app_icon', 'reset_app_icon', 'app_banners', 'save_banners', 'app_update', 'save_update', 'game_config', 'game_save', 'game_next', 'game_give'];
+  'save_reward', 'set_reward_block', 'app_icons', 'set_app_icon', 'reset_app_icon', 'app_banners', 'save_banners', 'app_update', 'save_update', 'game_config', 'game_save', 'game_next', 'game_give',
+  'theme_list', 'theme_save', 'theme_delete', 'theme_use'];
 
 function allowed(who, action) {
   if (who.role === 'master') return true;
@@ -855,6 +856,52 @@ async function handle(body, who) {
     return { ok: true, banners: clean };
   }
 
+  // ----- themes: background picture + icon set, one theme is used by every phone -----
+  // app_themes/<id> = { name, bg, dim, icons: { key: url } }, app_theme_active = <id> or none
+  if (a === 'theme_list') {
+    const [raw, active] = await Promise.all([val('app_themes'), val('app_theme_active')]);
+    const list = Object.keys(raw || {}).map((id) => Object.assign({ id }, raw[id]))
+      .sort((x, y) => num(x.ts) - num(y.ts));
+    return { ok: true, themes: list, active: typeof active === 'string' ? active : '' };
+  }
+
+  if (a === 'theme_save') {
+    const t = body.theme || {};
+    const name = cleanText(t.name, 30);
+    if (!name) return { status: 400, error: 'Enter a theme name' };
+    const bg = typeof t.bg === 'string' ? t.bg.trim().slice(0, 500) : '';
+    if (bg && bg.indexOf('https://') !== 0) return { status: 400, error: 'Background link must start with https://' };
+    const dim = Math.max(0, Math.min(80, parseInt(t.dim, 10) || 0));
+    const icons = {};
+    Object.keys(t.icons || {}).forEach((k) => {
+      const u = String(t.icons[k] || '');
+      if (ICON_KEYS.indexOf(k) >= 0 && u.indexOf('https://') === 0 && u.length <= 500) icons[k] = u;
+    });
+    const id = typeof t.id === 'string' && /^[A-Za-z0-9_-]{1,40}$/.test(t.id) ? t.id : db.ref('app_themes').push().key;
+    const old = (await val('app_themes/' + id)) || {};
+    await db.ref('app_themes/' + id).set({ name, bg, dim, icons, ts: old.ts || Date.now() });
+    return { ok: true, id };
+  }
+
+  if (a === 'theme_delete') {
+    const id = String(body.id || '');
+    if (!/^[A-Za-z0-9_-]{1,40}$/.test(id)) return { status: 400, error: 'Bad theme' };
+    await db.ref('app_themes/' + id).remove();
+    if ((await val('app_theme_active')) === id) await db.ref('app_theme_active').remove();
+    return { ok: true };
+  }
+
+  if (a === 'theme_use') {
+    const id = String(body.id || '');
+    if (!id) {
+      await db.ref('app_theme_active').remove();
+      return { ok: true, active: '' };
+    }
+    if (!/^[A-Za-z0-9_-]{1,40}$/.test(id) || !(await val('app_themes/' + id))) return { status: 404, error: 'Theme not found' };
+    await db.ref('app_theme_active').set(id);
+    return { ok: true, active: id };
+  }
+
   if (a === 'app_icons') {
     return { ok: true, icons: (await val('app_icons')) || {} };
   }
@@ -1161,12 +1208,12 @@ var MENU_ALL = [
   ] },
   { id: 'engage', label: 'Engagement', items: [['rewards', 'Rewards', 'rewards'], ['store', 'Store', 'store'], ['gifts', 'Gifts', 'store']] },
   { id: 'finance', label: 'Finance', items: [['coins', 'Edit Coins', 'master'], ['tx', 'Transactions', 'tx'], ['plans', 'Salary Plan', 'salary'], ['salary', 'Salary Summary', 'salary']] },
-  { id: 'system', label: 'System', items: [['icons', 'App Icons', 'master'], ['banners', 'Banners', 'master'], ['appupdate', 'App Update', 'master'], ['games', 'Game Control', 'master'], ['team', 'Team Logins', 'master'], ['logout', 'Logout']] }
+  { id: 'system', label: 'System', items: [['icons', 'App Icons', 'master'], ['banners', 'Banners', 'master'], ['appupdate', 'App Update', 'master'], ['themes', 'Themes', 'master'], ['games', 'Game Control', 'master'], ['team', 'Team Logins', 'master'], ['logout', 'Logout']] }
 ];
 var MENU = MENU_ALL;
 var TITLES = { dashboard: 'Dashboard', users: 'Users', live: 'Live', hosts: 'Hosts', agencies: 'Agencies',
   traders: 'Coin Traders', rewards: 'Rewards', store: 'Store', plans: 'Salary Plan', salary: 'Salary Summary', coins: 'Edit Coins', tx: 'Transactions',
-  team: 'Team Logins', icons: 'App Icons', banners: 'Banners', appupdate: 'App Update', games: 'Game Control', myagency: 'My Agency', mycoins: 'My Coins', livecontrol: 'Live Control', reports: 'Reports', gifts: 'Gifts' };
+  team: 'Team Logins', icons: 'App Icons', banners: 'Banners', appupdate: 'App Update', games: 'Game Control', myagency: 'My Agency', mycoins: 'My Coins', livecontrol: 'Live Control', reports: 'Reports', gifts: 'Gifts', themes: 'Themes' };
 function buildMenu() {
   if (ME.role === 'agency') { MENU = [{ id: 'myagency', label: 'My Agency', icon: '&#127970;' }, { id: 'logout', label: 'Logout', icon: '&#10162;' }]; return 'myagency'; }
   if (ME.role === 'reseller') { MENU = [{ id: 'mycoins', label: 'My Coins', icon: '&#129689;' }, { id: 'logout', label: 'Logout', icon: '&#10162;' }]; return 'mycoins'; }
@@ -1303,7 +1350,7 @@ function go(page) {
   $('main').innerHTML = '<div class="load">Loading...</div>';
   var f = { dashboard: pDashboard, users: pUsers, live: pLive, hosts: pHosts, agencies: pAgencies,
     traders: pTraders, rewards: pRewards, store: pStore, plans: pPlans, salary: pSalary, coins: pCoins, tx: pTx,
-    team: pTeam, icons: pIcons, banners: pBanners, appupdate: pAppUpdate, games: pGames, myagency: pMyAgency, mycoins: pMyCoins, livecontrol: pLiveControl, reports: pReports, gifts: pGifts }[page];
+    team: pTeam, icons: pIcons, banners: pBanners, appupdate: pAppUpdate, games: pGames, myagency: pMyAgency, mycoins: pMyCoins, livecontrol: pLiveControl, reports: pReports, gifts: pGifts, themes: pThemes }[page];
   if (!f) { $('main').innerHTML = '<div class="card empty">Page not found</div>'; return; }
   f().catch(function (e) { $('main').innerHTML = '<div class="card empty">' + esc(e.message) + '</div>'; });
 }
@@ -2365,6 +2412,137 @@ function bnSave() {
   }
   api('save_banners', { banners: BANNERS }).then(function (d) { BANNERS = d.banners || []; drawBanners(); toast('Banners saved'); })
     .catch(function (e) { toast(e.message); });
+}
+
+// ---------- themes ----------
+var THEMES = [], THEME_ACTIVE = '', TEDIT = null, TICON_KEY = '';
+function pThemes() {
+  return api('theme_list').then(function (d) {
+    THEMES = d.themes || [];
+    THEME_ACTIVE = d.active || '';
+    drawThemes();
+  });
+}
+function themeCard(id, name, bg, dim, count) {
+  var on = THEME_ACTIVE === id;
+  var pic = bg ? '<img src="' + esc(bg) + '" style="width:100%;height:100%;object-fit:cover">' :
+    '<div style="width:100%;height:100%;background:#100920"></div>';
+  return '<div class="rank" style="align-items:center;' + (on ? 'outline:2px solid #7b2ff7;border-radius:12px;padding:8px' : '') + '">' +
+    '<div style="width:54px;height:96px;border-radius:10px;overflow:hidden;position:relative;flex-shrink:0">' + pic +
+    (dim ? '<div style="position:absolute;inset:0;background:rgba(0,0,0,' + (dim / 100) + ')"></div>' : '') + '</div>' +
+    '<div class="who"><div>' + esc(name) + (on ? ' <span class="pill st-on">IN USE</span>' : '') + '</div><small>' +
+    (bg ? 'Background picture' : 'Normal dark background') + (count ? ' &middot; ' + count + ' icons' : '') + '</small></div>' +
+    '<div class="acts" style="flex-direction:column;gap:6px">' +
+    (on ? '' : '<button class="btn g sm" onclick="themeUse(&quot;' + id + '&quot;)">Use</button>') +
+    (id ? '<button class="btn l sm" onclick="themeEdit(&quot;' + id + '&quot;)">Edit</button><button class="btn r sm" onclick="themeDel(&quot;' + id + '&quot;)">Delete</button>' : '') +
+    '</div></div>';
+}
+function drawThemes() {
+  var h = '<div class="card"><h2>Themes</h2><div class="sub">A theme changes the background picture and icons of the app for everyone. ' +
+    'Tap Use and every phone shows it the next time a page opens. No app update needed.</div>' +
+    '<button class="btn" onclick="themeNew()">+ New theme</button></div>';
+  if (TEDIT) h += themeForm();
+  h += '<div class="card"><h2>All themes</h2><div style="height:10px"></div>';
+  h += themeCard('', 'Default (normal)', '', 0, 0);
+  THEMES.forEach(function (t) { h += themeCard(t.id, t.name, t.bg, t.dim || 0, Object.keys(t.icons || {}).length); });
+  h += '</div>';
+  h += '<input type="file" id="th_file" accept="image/*,.svga" style="display:none" onchange="themeIconFile(this)">' +
+    '<input type="file" id="th_bgfile" accept="image/*" style="display:none" onchange="themeBgFile(this)">';
+  $('main').innerHTML = h;
+}
+function themeForm() {
+  var e = TEDIT, icons = e.icons || {};
+  var h = '<div class="card"><h2>' + (e.id ? 'Edit theme' : 'New theme') + '</h2><div class="form">' +
+    '<label>Theme name</label><input id="th_name" value="' + esc(e.name || '') + '" placeholder="Pink Dream">' +
+    '<label>Background picture (tall, like a phone screen; big pictures are made smaller before upload)</label>' +
+    '<div style="display:flex;gap:10px;align-items:flex-start">' +
+    '<div id="th_prev" style="width:90px;height:160px;border-radius:12px;overflow:hidden;background:#100920;position:relative;flex-shrink:0">' +
+    (e.bg ? '<img src="' + esc(e.bg) + '" style="width:100%;height:100%;object-fit:cover">' : '') +
+    '<div id="th_dimbox" style="position:absolute;inset:0;background:rgba(0,0,0,' + ((e.dim || 0) / 100) + ')"></div></div>' +
+    '<div style="flex:1"><button class="btn sm" onclick="$(&quot;th_bgfile&quot;).value=&quot;&quot;;$(&quot;th_bgfile&quot;).click()">Upload picture</button>' +
+    (e.bg ? ' <button class="btn l sm" onclick="themeRead();TEDIT.bg=&quot;&quot;;drawThemes()">Remove</button>' : '') +
+    '<label style="margin-top:10px">Darkness (so text is easy to read): <b id="th_dimv">' + (e.dim || 0) + '%</b></label>' +
+    '<input id="th_dim" type="range" min="0" max="80" step="5" value="' + (e.dim || 0) + '" oninput="$(&quot;th_dimv&quot;).textContent=this.value+&quot;%&quot;;$(&quot;th_dimbox&quot;).style.background=&quot;rgba(0,0,0,&quot;+(this.value/100)+&quot;)&quot;" style="width:100%"></div></div>' +
+    '<label style="margin-top:14px">Icons for this theme (optional, PNG or moving SVGA). Empty = the normal icon.</label>';
+  ICON_GROUPS.forEach(function (g) {
+    h += '<div style="font-size:13px;font-weight:600;margin:10px 0 4px">' + esc(g[0]) + '</div><div style="display:flex;flex-wrap:wrap;gap:8px">';
+    g[1].forEach(function (it) {
+      var cur = icons[it[0]];
+      h += '<div style="width:64px;text-align:center;font-size:10px">' +
+        '<div onclick="themePickIcon(&quot;' + it[0] + '&quot;)" style="width:52px;height:52px;margin:0 auto 3px;border-radius:12px;background:#f1ecfb;display:flex;align-items:center;justify-content:center;overflow:hidden;cursor:pointer;border:1px dashed #b9a6ea">' +
+        (cur ? (isSvga(cur) ? '<b style="font-size:10px;color:#7b2ff7">SVGA</b>' : '<img src="' + esc(cur) + '" style="width:44px;height:44px;object-fit:contain">') : '<span style="font-size:20px;color:#b9a6ea">+</span>') +
+        '</div>' + esc(it[1]) + (cur ? '<div><a href="#" onclick="themeRead();delete TEDIT.icons[&quot;' + it[0] + '&quot;];drawThemes();return false" style="color:#c0392b">remove</a></div>' : '') + '</div>';
+    });
+    h += '</div>';
+  });
+  h += '</div><div class="row2" style="margin-top:14px"><button class="btn l" onclick="TEDIT=null;drawThemes()">Cancel</button>' +
+    '<button class="btn" onclick="themeSave()">' + (e.id ? 'Save changes' : 'Save theme') + '</button></div></div>';
+  return h;
+}
+function themeNew() { TEDIT = { name: '', bg: '', dim: 20, icons: {} }; drawThemes(); window.scrollTo(0, 0); }
+function themeEdit(id) {
+  var t = THEMES.filter(function (x) { return x.id === id; })[0];
+  if (!t) return;
+  TEDIT = JSON.parse(JSON.stringify(t)); TEDIT.icons = TEDIT.icons || {};
+  drawThemes(); window.scrollTo(0, 0);
+}
+function themeRead() {
+  if (!TEDIT || !$('th_name')) return;
+  TEDIT.name = $('th_name').value;
+  TEDIT.dim = parseInt($('th_dim').value, 10) || 0;
+}
+// big photos are made 1080 px wide JPG in the browser, so they stay under the 3 MB upload limit
+function themeBgFile(inp) {
+  var f = inp.files && inp.files[0];
+  if (!f) return;
+  themeRead();
+  toast('Preparing picture...');
+  var img = new Image(), url = URL.createObjectURL(f);
+  img.onload = function () {
+    var w = Math.min(1080, img.width), h = Math.round(img.height * w / img.width);
+    var c = document.createElement('canvas'); c.width = w; c.height = h;
+    c.getContext('2d').drawImage(img, 0, 0, w, h);
+    URL.revokeObjectURL(url);
+    var data = c.toDataURL('image/jpeg', 0.85);
+    toast('Uploading...');
+    api('upload_asset', { name: 'theme.jpg', data: data }).then(function (d) {
+      TEDIT.bg = d.url; toast('Picture uploaded'); drawThemes();
+    }).catch(function (e) { toast(e.message); });
+  };
+  img.onerror = function () { toast('Could not open this picture'); };
+  img.src = url;
+}
+function themePickIcon(key) { themeRead(); TICON_KEY = key; var f = $('th_file'); f.value = ''; f.click(); }
+function themeIconFile(inp) {
+  var f = inp.files && inp.files[0];
+  if (!f || !TICON_KEY) return;
+  if (!/[.](png|webp|jpg|jpeg|svga)$/i.test(f.name)) { toast('Only PNG, WEBP, JPG or SVGA'); return; }
+  if (f.size > 3000000) { toast('File is too big (max 3 MB)'); return; }
+  var key = TICON_KEY, r = new FileReader();
+  toast('Uploading...');
+  r.onload = function () {
+    api('upload_asset', { name: f.name.toLowerCase(), data: String(r.result) }).then(function (d) {
+      TEDIT.icons[key] = d.url; toast('Icon added'); drawThemes();
+    }).catch(function (e) { toast(e.message); });
+  };
+  r.readAsDataURL(f);
+}
+function themeSave() {
+  themeRead();
+  if (!TEDIT.name.trim()) { toast('Enter a theme name'); return; }
+  api('theme_save', { theme: TEDIT }).then(function () { toast('Theme saved'); TEDIT = null; go('themes'); })
+    .catch(function (e) { toast(e.message); });
+}
+function themeUse(id) {
+  api('theme_use', { id: id }).then(function () { toast(id ? 'Theme in use for everyone' : 'Default theme in use'); go('themes'); })
+    .catch(function (e) { toast(e.message); });
+}
+function themeDel(id) {
+  var t = THEMES.filter(function (x) { return x.id === id; })[0];
+  ask('Delete the theme ' + (t ? t.name : '') + '?', '', function () {
+    api('theme_delete', { id: id }).then(function () { toast('Theme deleted'); go('themes'); })
+      .catch(function (e) { toast(e.message); });
+  });
 }
 
 // ---------- app icons ----------
