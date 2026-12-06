@@ -1726,11 +1726,11 @@ function drawGifts() {
     '<label>Icon in the gift list (.png, .webp or .svga)</label>' +
     '<div style="display:flex;gap:8px;align-items:center"><input id="gf_icon" style="flex:1" value="' + esc(e.icon) + '" placeholder="https://... or upload a file" onchange="giftPrev()">' +
     '<button class="btn sm" onclick="$(&quot;gf_ifile&quot;).click()">Upload</button>' +
-    '<input type="file" id="gf_ifile" accept=".svga,.png,.webp,.jpg,.jpeg,.gif" style="display:none" onchange="giftUpload(this,&quot;gf_icon&quot;)"></div>' +
+    '<input type="file" id="gf_ifile" accept="*/*" style="display:none" onchange="giftUpload(this,&quot;gf_icon&quot;)"></div>' +
     '<label>Full screen animation when sent (.svga, optional)</label>' +
     '<div style="display:flex;gap:8px;align-items:center"><input id="gf_anim" style="flex:1" value="' + esc(e.anim) + '" placeholder="https://... or upload a file" onchange="giftPrev()">' +
     '<button class="btn sm" onclick="$(&quot;gf_afile&quot;).click()">Upload</button>' +
-    '<input type="file" id="gf_afile" accept=".svga" style="display:none" onchange="giftUpload(this,&quot;gf_anim&quot;)"></div>' +
+    '<input type="file" id="gf_afile" accept="*/*" style="display:none" onchange="giftUpload(this,&quot;gf_anim&quot;)"></div>' +
     '<div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:10px">' +
     '<div><div style="font-size:12px;color:#8a8aa0;margin-bottom:4px">Icon</div><div id="gf_pi" style="width:110px;height:110px;border-radius:14px;background:#1a1030;overflow:hidden"></div></div>' +
     '<div><div style="font-size:12px;color:#8a8aa0;margin-bottom:4px">Animation</div><div id="gf_pa" style="width:180px;height:180px;border-radius:14px;background:#1a1030;overflow:hidden"></div></div></div></div>' +
@@ -1773,14 +1773,20 @@ function giftPrev() {
 }
 function giftUpload(inp, field) {
   var f = inp.files && inp.files[0];
-  if (!f) return;
+  inp.value = '';
+  if (!f) { toast('No file picked'); return; }
+  var nm = String(f.name || '').toLowerCase();
+  var okExt = field === 'gf_anim' ? /[.]svga$/.test(nm) : /[.](svga|png|webp|jpg|jpeg|gif)$/.test(nm);
+  if (!okExt) { toast(field === 'gf_anim' ? 'Pick a .svga file (this is ' + (nm || 'unknown') + ')' : 'Pick a .png, .webp or .svga file'); return; }
   if (f.size > 3000000) { toast('File is too big (max 3 MB)'); return; }
   var r = new FileReader();
-  toast('Uploading...');
+  toast('Uploading ' + f.name + '...');
+  r.onerror = function () { toast('Could not read the file'); };
   r.onload = function () {
-    api('upload_asset', { name: f.name, data: String(r.result) }).then(function (d) {
-      $(field).value = d.url;
+    api('upload_asset', { name: nm, data: String(r.result) }).then(function (d) {
       GEDIT = giftRead();
+      GEDIT[field === 'gf_anim' ? 'anim' : 'icon'] = d.url;
+      $(field).value = d.url;
       toast('File uploaded');
       giftPrev();
     }).catch(function (err) { toast(err.message); });
