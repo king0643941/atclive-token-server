@@ -118,7 +118,7 @@ async function appAction(db, admin, uid, body) {
     if (roomHost === uid) {
       const inv = (await db.ref('pk_invites/' + uid).once('value')).val();
       if (inv && Date.now() - num(inv.ts, 0) < INVITE_MS && !m) {
-        out.invite = { from: inv.from, name: await nameOf(db, inv.from), minutes: cfg.minutes };
+        out.invite = { from: inv.from, name: await nameOf(db, inv.from), minutes: num(inv.minutes, cfg.minutes) };
       }
     }
     return { status: 200, json: out };
@@ -153,7 +153,8 @@ async function appAction(db, admin, uid, body) {
     if (!target || target === uid) return { status: 400, json: { error: 'Pick a host' } };
     if (!(await isVideoLive(db, target))) return { status: 400, json: { error: 'That host is not live' } };
     { let tm = await currentMatch(db, target); if (tm) tm = await settleMatch(db, tm); if (tm) return { status: 400, json: { error: 'That host is in a PK' } }; }
-    await db.ref('pk_invites/' + target).set({ from: uid, ts: admin.database.ServerValue.TIMESTAMP });
+    const minutes = [5, 10].indexOf(parseInt(body.minutes, 10)) >= 0 ? parseInt(body.minutes, 10) : cfg.minutes;
+    await db.ref('pk_invites/' + target).set({ from: uid, minutes, ts: admin.database.ServerValue.TIMESTAMP });
     return { status: 200, json: { ok: true, name: await nameOf(db, target) } };
   }
 
@@ -174,7 +175,7 @@ async function appAction(db, admin, uid, body) {
     }
     const now = Date.now();
     const ref = db.ref('pk_matches').push();
-    const m = { a: from, b: uid, scoreA: 0, scoreB: 0, startAt: now + COUNTDOWN_MS, endAt: now + COUNTDOWN_MS + cfg.minutes * 60000, ts: now };
+    const m = { a: from, b: uid, scoreA: 0, scoreB: 0, startAt: now + COUNTDOWN_MS, endAt: now + COUNTDOWN_MS + num(inv.minutes, cfg.minutes) * 60000, ts: now };
     await ref.set(m);
     await Promise.all([db.ref('pk_now/' + from).set(ref.key), db.ref('pk_now/' + uid).set(ref.key)]);
     return { status: 200, json: { ok: true } };
@@ -186,6 +187,16 @@ async function appAction(db, admin, uid, body) {
     if (m && !m.done) {
       const winner = uid === m.a ? 'b' : 'a';
       await db.ref('pk_matches/' + m.id).update({ done: true, winner, endAt: Date.now(), quit: uid });
+    }
+    return { status: 200, json: { ok: true } };
+  }
+
+  // either host ends the PK now: the side with more gifts wins
+  if (body.action === 'pk_stop') {
+    const m = await currentMatch(db, uid);
+    if (m && !m.done) {
+      const a = num(m.scoreA, 0), b = num(m.scoreB, 0);
+      await db.ref('pk_matches/' + m.id).update({ done: true, winner: a > b ? 'a' : b > a ? 'b' : 'draw', endAt: Date.now(), stoppedBy: uid });
     }
     return { status: 200, json: { ok: true } };
   }
