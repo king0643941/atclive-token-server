@@ -452,6 +452,10 @@ module.exports = async (req, res) => {
     if (!uid) return res.status(401).json({ error: 'login required' });
 
     // mini games (free chips only) live in _game.js
+    if (typeof body.action === 'string' && body.action.indexOf('pk_') === 0) {
+      const out = await require('./_pk.js').appAction(db, admin, uid, body);
+      return res.status(out.status).json(out.json);
+    }
     if (typeof body.action === 'string' && body.action.indexOf('game_') === 0) {
       const out = await require('./_game.js').appAction(db, admin, uid, body);
       return res.status(out.status).json(out.json);
@@ -522,6 +526,11 @@ module.exports = async (req, res) => {
         .ref('salary_gifts/' + monthKey() + '/' + hostId)
         .transaction((cur) => (typeof cur === 'number' ? cur : 0) + gift.price);
       await addDayCoins(hostId, gift.price);
+      try {
+        await require('./_pk.js').addGift(db, hostId, uid, gift.price);
+      } catch (e) {
+        console.error('pk gift failed', e);
+      }
       await db
         .ref('wallets/' + uid + '/spent')
         .transaction((cur) => (typeof cur === 'number' ? cur : 0) + gift.price);

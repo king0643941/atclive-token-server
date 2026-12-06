@@ -145,7 +145,7 @@ const PERMS = ['users', 'agencies', 'traders', 'tx', 'rewards', 'store', 'salary
 const PERM_OF = {
   users: 'users', live: 'users', hosts: 'users', balance: 'users', set_ban: 'users',
   set_device_ban: 'users', devices: 'users', set_host: 'users',
-  live_control: 'users', live_config_save: 'users', video_call_level: 'users', set_live_perm: 'users',
+  live_control: 'users', live_config_save: 'users', video_call_level: 'users', pk_config: 'users', pk_save: 'users', set_live_perm: 'users',
   reports: 'users', report_done: 'users',
   agencies: 'agencies', agency_hosts: 'agencies', make_agency: 'agencies', remove_agency: 'agencies',
   create_agency_full: 'agencies',
@@ -575,6 +575,15 @@ async function handle(body, who) {
     const c = cfg || {};
     const list = Object.keys(perms || {}).filter((u) => perms[u] === true).map((u) => person(all, u));
     return { ok: true, audio: c.audio !== false, video: c.video !== false, videoCallLevel: Number.isInteger(c.videoCallLevel) ? c.videoCallLevel : 5, users: list };
+  }
+
+  if (a === 'pk_config') {
+    return require('./_pk.js').adminConfig(db);
+  }
+  if (a === 'pk_save') {
+    try {
+      return { ok: true, config: await require('./_pk.js').adminSave(db, body) };
+    } catch (e) { return { status: 400, error: e.message }; }
   }
 
   if (a === 'video_call_level') {
@@ -1413,7 +1422,8 @@ function pLiveControl() {
     h += '<div class="card"><h2>Guest video call</h2><div class="sub">On a video live, guests can always join with audio. To open the camera a guest needs at least this level. ' +
       'Levels: Lv 2 = 10,000 coins sent in gifts, Lv 3 = 50,000, Lv 4 = 200,000, Lv 5 = 500,000, Lv 6 = 1M, Lv 7 = 2M, Lv 8 = 5M, Lv 9 = 10M, Lv 10 = 20M.</div>' +
       '<div style="display:flex;gap:8px;align-items:center">From Lv <input id="vclv" inputmode="numeric" style="width:80px" value="' + d.videoCallLevel + '">' +
-      '<button class="btn g sm" style="margin-left:auto" onclick="saveVcLevel()">Save</button></div></div>';
+      '<button class="btn g sm" style="margin-left:auto" onclick="saveVcLevel()">Save</button></div></div>' +
+      '<div class="card" id="pkcard"><div class="empty">Loading PK...</div></div>';
     h += '<div class="card"><h2>Video live permission</h2><div class="sub">This ID can go video live without being a host</div>' +
       '<div class="form"><input id="lp_id" data-id="1" inputmode="numeric" placeholder="Type user ID"></div>' +
       '<button class="btn g" style="width:100%;margin-top:10px" onclick="livePerm($(&quot;lp_id&quot;).value,true)">Give permission</button></div>';
@@ -1425,7 +1435,30 @@ function pLiveControl() {
         '<button class="btn r sm" onclick="livePerm(&quot;' + esc(p.shortId) + '&quot;,false)">Remove</button></div>';
     });
     $('main').innerHTML = h + '</div>';
+    loadPk();
   });
+}
+function loadPk() {
+  api('pk_config').then(function (d) {
+    var c = d.config;
+    var h = '<h2>PK battle</h2><div class="sub">Two video hosts battle; gifts during the PK add to each side. Hosts start it with the PK button.</div>' +
+      '<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><label><input type="checkbox" id="pk_on" style="width:auto"' + (c.on ? ' checked' : '') + '> PK on</label>' +
+      '<span>Minutes <input id="pk_min" inputmode="numeric" style="width:70px" value="' + c.minutes + '"></span>' +
+      '<button class="btn g sm" onclick="savePk()">Save</button></div>';
+    if (d.history.length) {
+      h += '<div class="wrap" style="margin-top:12px"><table class="tbl"><tr><th>Host A</th><th>Score</th><th>Host B</th><th>Winner</th><th>When</th></tr>';
+      d.history.forEach(function (m) {
+        var w = m.winner === 'a' ? m.nameA : m.winner === 'b' ? m.nameB : (m.winner === 'live' ? 'Live now' : 'Draw');
+        h += '<tr><td>' + esc(m.nameA) + '</td><td>' + fmt(m.scoreA) + ' : ' + fmt(m.scoreB) + '</td><td>' + esc(m.nameB) + '</td><td>' + esc(w) + '</td><td>' + esc(when(m.ts)) + '</td></tr>';
+      });
+      h += '</table></div>';
+    }
+    if ($('pkcard')) $('pkcard').innerHTML = h;
+  }).catch(function () {});
+}
+function savePk() {
+  api('pk_save', { on: $('pk_on').checked, minutes: $('pk_min').value }).then(function () { toast('PK saved'); loadPk(); })
+    .catch(function (e) { toast(e.message); });
 }
 function saveVcLevel() {
   api('video_call_level', { level: $('vclv').value }).then(function (d) { toast('Video call from Lv ' + d.level); })
