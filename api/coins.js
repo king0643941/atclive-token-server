@@ -522,28 +522,23 @@ module.exports = async (req, res) => {
       if (!(await takeCoins(uid, gift.price))) {
         return res.status(402).json({ error: 'not enough coins' });
       }
-      await db
-        .ref('salary_gifts/' + monthKey() + '/' + hostId)
-        .transaction((cur) => (typeof cur === 'number' ? cur : 0) + gift.price);
-      await addDayCoins(hostId, gift.price);
-      try {
-        await require('./_pk.js').addGift(db, hostId, uid, gift.price);
-      } catch (e) {
-        console.error('pk gift failed', e);
-      }
-      await db
-        .ref('wallets/' + uid + '/spent')
-        .transaction((cur) => (typeof cur === 'number' ? cur : 0) + gift.price);
-      await db
-        .ref('wallets/' + hostId + '/earned')
-        .transaction((cur) => (typeof cur === 'number' ? cur : 0) + gift.price);
+      // show the gift in the live first, then save the totals together
       if (roomId === hostId) {
         await db.ref('live_gifts/' + hostId).push({
           name: cleanName(body.name),
           gift: gift.label,
+          price: gift.price,
           ts: admin.database.ServerValue.TIMESTAMP,
         });
       }
+      const add = (cur) => (typeof cur === 'number' ? cur : 0) + gift.price;
+      await Promise.all([
+        db.ref('salary_gifts/' + monthKey() + '/' + hostId).transaction(add),
+        addDayCoins(hostId, gift.price),
+        require('./_pk.js').addGift(db, hostId, uid, gift.price).catch((e) => console.error('pk gift failed', e)),
+        db.ref('wallets/' + uid + '/spent').transaction(add),
+        db.ref('wallets/' + hostId + '/earned').transaction(add),
+      ]);
       const coins = (await db.ref('wallets/' + uid + '/coins').once('value')).val() || 0;
       return res.status(200).json({ ok: true, coins });
     }
