@@ -1,5 +1,6 @@
 // Public list for the app: custom icons (App Icons page), banners, and the theme in use (Themes page).
-// { icons: { nav_home: "https://..." }, banners: [{ image, link }], theme: { id, name, bg, dim } }
+// { icons: { nav_home: "https://..." }, banners: [{ image, link } or { top, link }], theme: { id, name, bg, dim } }
+// After the dashboard banners come the automatic ones: top host, sender, room, agency and gamer of the week.
 // Icons of the theme in use replace the App Icons ones.
 const admin = require('firebase-admin');
 
@@ -21,6 +22,71 @@ function goodLinks(raw) {
     if (typeof raw[k] === 'string' && raw[k].indexOf('https://') === 0) out[k] = raw[k];
   });
   return out;
+}
+
+// ---------- automatic "top of the week" banners (from the ranking numbers) ----------
+// weeksBack 0 = this week, 1 = last week (Monday to Sunday, Bangladesh time)
+function weekKeys(weeksBack) {
+  const t = new Date(Date.now() + 6 * 3600 * 1000);
+  const back = (t.getUTCDay() + 6) % 7 + 7 * weeksBack; // days since that Monday
+  const mon = new Date(t.getTime() - back * 86400000).toISOString().slice(0, 10);
+  return { rank: 'w' + mon, game: mon };
+}
+
+function short(n) {
+  const f = (v) => { let s = v.toFixed(v >= 100 ? 1 : 2); while (s.indexOf('.') >= 0 && /[0.]$/.test(s)) s = s.slice(0, -1); return s; };
+  if (n >= 1000000) return f(n / 1000000) + 'M';
+  if (n >= 1000) return f(n / 1000) + 'K';
+  return String(n);
+}
+
+async function topOf(path) {
+  const v = (await db.ref(path).orderByValue().limitToLast(1).once('value')).val() || {};
+  const id = Object.keys(v)[0];
+  return id && typeof v[id] === 'number' && v[id] > 0 ? { id, score: v[id] } : null;
+}
+
+async function user(uid) {
+  const u = (await db.ref('users/' + uid).once('value')).val() || {};
+  return { name: typeof u.name === 'string' && u.name.trim() ? u.name.trim().slice(0, 24) : 'ATCLIVE User', shortId: u.shortId ? String(u.shortId) : '' };
+}
+
+// the winners of LAST week stay on the banner for the whole of this week (7 days);
+// on Monday the new winners come. In the first week (no last week yet) this week's leaders show.
+async function winner(path, last, now) {
+  return (await topOf(path + last)) || (await topOf(path + now));
+}
+
+async function topBanners() {
+  const last = weekKeys(1);
+  const now = weekKeys(0);
+  const [host, rich, agency, gamer, room] = await Promise.all([
+    winner('rank/charm/', last.rank, now.rank), winner('rank/wealth/', last.rank, now.rank),
+    winner('rank/agency/', last.rank, now.rank), winner('game_top/', last.game, now.game),
+    winner('rank/room/', last.rank, now.rank),
+  ]);
+  const out = [];
+  if (host) {
+    const u = await user(host.id);
+    out.push({ kind: 'host', title: 'TOP HOST OF THE WEEK', uid: host.id, name: u.name, sub: 'ID ' + u.shortId + ' · ' + short(host.score) + ' diamonds' });
+  }
+  if (rich) {
+    const u = await user(rich.id);
+    out.push({ kind: 'sender', title: 'TOP SENDER OF THE WEEK', uid: rich.id, name: u.name, sub: 'ID ' + u.shortId + ' · sent ' + short(rich.score) + ' coins' });
+  }
+  if (room) {
+    const u = await user(room.id);
+    out.push({ kind: 'room', title: 'TOP ROOM OF THE WEEK', uid: room.id, name: u.name + '\'s room', sub: 'ID ' + u.shortId + ' \u00b7 ' + short(room.score) + ' coins in gifts' });
+  }
+  if (agency) {
+    const a = (await db.ref('agencies/' + agency.id).once('value')).val() || {};
+    out.push({ kind: 'agency', title: 'TOP AGENCY OF THE WEEK', uid: a.owner || '', name: (a.name || 'Agency ' + agency.id).slice(0, 24), sub: 'Agency ' + agency.id + ' · ' + short(agency.score) + ' coins' });
+  }
+  if (gamer) {
+    const u = await user(gamer.id);
+    out.push({ kind: 'gamer', title: 'TOP GAMER OF THE WEEK', uid: gamer.id, name: u.name, sub: 'ID ' + u.shortId + ' · won ' + short(gamer.score) });
+  }
+  return out.map((t) => ({ top: t, link: 'ranking' }));
 }
 
 module.exports = async (req, res) => {
@@ -50,6 +116,11 @@ module.exports = async (req, res) => {
       .filter((b) => b && typeof b.image === 'string' && b.image.indexOf('https://') === 0)
       .slice(0, 8)
       .map((b) => ({ image: b.image, link: typeof b.link === 'string' ? b.link : '' }));
+    try {
+      banners.push(...(await topBanners()));
+    } catch (e) {
+      console.error('top banners failed', e);
+    }
     res.setHeader('Cache-Control', 'public, max-age=30');
     return res.status(200).json({ icons, banners, theme });
   } catch (e) {
