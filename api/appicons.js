@@ -46,9 +46,29 @@ async function topOf(path) {
   return id && typeof v[id] === 'number' && v[id] > 0 ? { id, score: v[id] } : null;
 }
 
+const ROLE_ITEMS = {
+  ready_ceo: 'CEO', ready_super_admin: 'Super Admin', ready_admin: 'Admin', ready_agency: 'Agency',
+  ready_reseller: 'Reseller', ready_host: 'Host', ready_gamer: 'Gamer',
+};
+const BADGE_ORDER = ['CEO', 'Super Admin', 'Admin', 'Agency', 'Reseller', 'Host', 'Gamer'];
+
 async function user(uid) {
-  const u = (await db.ref('users/' + uid).once('value')).val() || {};
-  return { name: typeof u.name === 'string' && u.name.trim() ? u.name.trim().slice(0, 24) : 'ATCLIVE User', shortId: u.shortId ? String(u.shortId) : '' };
+  const [us, ag, rs, hs, own] = await Promise.all([
+    db.ref('users/' + uid).once('value'), db.ref('agencyOf/' + uid).once('value'),
+    db.ref('resellers/' + uid).once('value'), db.ref('hosts/' + uid).once('value'),
+    db.ref('user_items/' + uid).once('value'),
+  ]);
+  const u = us.val() || {};
+  // the same badges as on the profile (VIP is added by the app): role items from the Store + agency, reseller, host
+  const set = new Set();
+  const items = own.val() || {};
+  const now = Date.now();
+  Object.keys(ROLE_ITEMS).forEach((id) => { if (items[id] && items[id].expires > now) set.add(ROLE_ITEMS[id]); });
+  if (ag.val()) set.add('Agency');
+  if (rs.val() === true) set.add('Reseller');
+  if (hs.exists()) set.add('Host');
+  const badges = BADGE_ORDER.filter((b) => set.has(b));
+  return { name: typeof u.name === 'string' && u.name.trim() ? u.name.trim().slice(0, 24) : 'ATCLIVE User', shortId: u.shortId ? String(u.shortId) : '', badges };
 }
 
 // the winners of LAST week stay on the banner for the whole of this week (7 days);
@@ -68,23 +88,23 @@ async function topBanners() {
   const out = [];
   if (host) {
     const u = await user(host.id);
-    out.push({ kind: 'host', title: 'TOP HOST OF THE WEEK', uid: host.id, name: u.name, sub: 'ID ' + u.shortId + ' · ' + short(host.score) + ' diamonds' });
+    out.push({ kind: 'host', title: 'TOP HOST OF THE WEEK', uid: host.id, name: u.name, sub: 'ID ' + u.shortId, badges: u.badges });
   }
   if (rich) {
     const u = await user(rich.id);
-    out.push({ kind: 'sender', title: 'TOP SENDER OF THE WEEK', uid: rich.id, name: u.name, sub: 'ID ' + u.shortId + ' · sent ' + short(rich.score) + ' coins' });
+    out.push({ kind: 'sender', title: 'TOP SENDER OF THE WEEK', uid: rich.id, name: u.name, sub: 'ID ' + u.shortId, badges: u.badges });
   }
   if (room) {
     const u = await user(room.id);
-    out.push({ kind: 'room', title: 'TOP ROOM OF THE WEEK', uid: room.id, name: u.name + '\'s room', sub: 'ID ' + u.shortId + ' \u00b7 ' + short(room.score) + ' coins in gifts' });
+    out.push({ kind: 'room', title: 'TOP ROOM OF THE WEEK', uid: room.id, name: u.name + '\'s room', sub: 'ID ' + u.shortId, badges: u.badges });
   }
   if (agency) {
     const a = (await db.ref('agencies/' + agency.id).once('value')).val() || {};
-    out.push({ kind: 'agency', title: 'TOP AGENCY OF THE WEEK', uid: a.owner || '', name: (a.name || 'Agency ' + agency.id).slice(0, 24), sub: 'Agency ' + agency.id + ' · ' + short(agency.score) + ' coins' });
+    out.push({ kind: 'agency', title: 'TOP AGENCY OF THE WEEK', uid: a.owner || '', name: (a.name || 'Agency ' + agency.id).slice(0, 24), sub: 'Agency ID ' + agency.id });
   }
   if (gamer) {
     const u = await user(gamer.id);
-    out.push({ kind: 'gamer', title: 'TOP GAMER OF THE WEEK', uid: gamer.id, name: u.name, sub: 'ID ' + u.shortId + ' · won ' + short(gamer.score) });
+    out.push({ kind: 'gamer', title: 'TOP GAMER OF THE WEEK', uid: gamer.id, name: u.name, sub: 'ID ' + u.shortId, badges: u.badges });
   }
   return out.map((t) => ({ top: t, link: 'ranking' }));
 }
