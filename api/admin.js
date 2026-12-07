@@ -199,7 +199,7 @@ const ICON_KEYS = ["logo", "nav_home", "nav_live", "nav_golive", "nav_message", 
 // only the owner (master dashboard) may create, remove or change coins and money settings
 const MASTER_ONLY = ['add_coins', 'set_coins', 'remove_agency', 'salary_save', 'salary_pay', 'day_minutes_save',
   'save_reward', 'set_reward_block', 'app_icons', 'set_app_icon', 'reset_app_icon', 'app_banners', 'save_banners', 'app_update', 'save_update', 'game_config', 'game_save', 'game_next', 'game_give',
-  'theme_list', 'theme_save', 'theme_delete', 'theme_use'];
+  'theme_list', 'theme_save', 'theme_delete', 'theme_use', 'rank_look', 'rank_look_save'];
 
 function allowed(who, action) {
   if (who.role === 'master') return true;
@@ -576,7 +576,7 @@ async function handle(body, who) {
     const [cfg, perms, all] = await Promise.all([val('live_config'), val('live_perms'), loadAll()]);
     const c = cfg || {};
     const list = Object.keys(perms || {}).filter((u) => perms[u] === true).map((u) => person(all, u));
-    return { ok: true, audio: c.audio !== false, video: c.video !== false, videoCallLevel: Number.isInteger(c.videoCallLevel) ? c.videoCallLevel : 5, maxSeats: [2, 4, 6, 9].indexOf(c.maxSeats) >= 0 ? c.maxSeats : 9, users: list };
+    return { ok: true, audio: c.audio !== false, video: c.video !== false, videoCallLevel: Number.isInteger(c.videoCallLevel) ? c.videoCallLevel : 5, maxSeats: [2, 4, 6, 9].indexOf(c.maxSeats) >= 0 ? c.maxSeats : 9, notify: c.notify !== false, users: list };
   }
 
   if (a === 'pk_config') {
@@ -586,6 +586,19 @@ async function handle(body, who) {
     try {
       return { ok: true, config: await require('./_pk.js').adminSave(db, body) };
     } catch (e) { return { status: 400, error: e.message }; }
+  }
+
+  // ----- ranking page look: background + TOP 1/2/3 frames (empty = the app's own design) -----
+  if (a === 'rank_look') {
+    const c = (await val('rank_config')) || {};
+    return { ok: true, look: { bg: c.bg || '', f1: c.f1 || '', f2: c.f2 || '', f3: c.f3 || '' } };
+  }
+  if (a === 'rank_look_save') {
+    const l = body.look || {};
+    const clean = (v) => (typeof v === 'string' && /^https:\/\//.test(v) ? v.slice(0, 300) : '');
+    const look = { bg: clean(l.bg), f1: clean(l.f1), f2: clean(l.f2), f3: clean(l.f3) };
+    await db.ref('rank_config').set(look);
+    return { ok: true, look };
   }
 
   if (a === 'max_seats') {
@@ -603,7 +616,7 @@ async function handle(body, who) {
   }
 
   if (a === 'live_config_save') {
-    const kind = body.kind === 'video' ? 'video' : 'audio';
+    const kind = body.kind === 'video' ? 'video' : body.kind === 'notify' ? 'notify' : 'audio';
     await db.ref('live_config/' + kind).set(body.on === true);
     return { ok: true };
   }
@@ -1509,13 +1522,14 @@ function pLive() { return peoplePage('live', 'live', 'No one is live right now')
 function pLiveControl() {
   return api('live_control').then(function (d) {
     var sw2 = function (kind, on, title, sub) {
-      return '<div class="rank" style="padding:12px"><div class="ico" style="background:linear-gradient(135deg,' + (kind === 'audio' ? '#c084fc,#9333ea' : '#ff7a9c,#e53950') + ')">' + (kind === 'audio' ? '&#127908;' : '&#127909;') + '</div>' +
+      return '<div class="rank" style="padding:12px"><div class="ico" style="background:linear-gradient(135deg,' + (kind === 'audio' ? '#c084fc,#9333ea' : kind === 'notify' ? '#ffd166,#f59e0b' : '#ff7a9c,#e53950') + ')">' + (kind === 'audio' ? '&#127908;' : kind === 'notify' ? '&#128276;' : '&#127909;') + '</div>' +
         '<div class="who"><div style="font-weight:600">' + title + ' <span class="pill ' + (on ? 'st-on' : 'st-off') + '">' + (on ? 'ON' : 'OFF') + '</span></div><small>' + sub + '</small></div>' +
         '<label class="sw"><input type="checkbox"' + (on ? ' checked' : '') + ' onchange="liveSwitch(&quot;' + kind + '&quot;,this)"><span></span></label></div>';
     };
     var h = '<div class="card"><h2>Live switches</h2><div class="sub">Turn live on or off for everyone. Works right away, change it any time.</div>' +
       sw2('audio', d.audio, 'Audio Live', 'Every user can start audio live') +
-      sw2('video', d.video, 'Video Live', 'Hosts and permitted IDs can start video live') + '</div>';
+      sw2('video', d.video, 'Video Live', 'Hosts and permitted IDs can start video live') +
+      sw2('notify', d.notify, 'Live notification', 'When a host goes live, every phone gets a notification (once in 30 minutes per host)') + '</div>';
     h += '<div class="card"><h2>Guest video call</h2><div class="sub">On a video live, guests can always join with audio. To open the camera a guest needs at least this level. ' +
       'Levels: Lv 2 = 10,000 coins sent in gifts, Lv 3 = 50,000, Lv 4 = 200,000, Lv 5 = 500,000, Lv 6 = 1M, Lv 7 = 2M, Lv 8 = 5M, Lv 9 = 10M, Lv 10 = 20M.</div>' +
       '<div style="display:flex;gap:8px;align-items:center">From Lv <input id="vclv" inputmode="numeric" style="width:80px" value="' + d.videoCallLevel + '">' +
@@ -1572,7 +1586,7 @@ function saveVcLevel() {
 function liveSwitch(kind, el) {
   var on = el.checked;
   api('live_config_save', { kind: kind, on: on }).then(function () {
-    toast((kind === 'audio' ? 'Audio' : 'Video') + ' live ' + (on ? 'ON' : 'OFF')); go('livecontrol');
+    toast((kind === 'audio' ? 'Audio live' : kind === 'notify' ? 'Live notification' : 'Video live') + ' ' + (on ? 'ON' : 'OFF')); go('livecontrol');
   }).catch(function (e) { el.checked = !on; toast(e.message); });
 }
 function livePerm(shortId, on) {
@@ -2417,11 +2431,67 @@ function bnSave() {
 // ---------- themes ----------
 var THEMES = [], THEME_ACTIVE = '', TEDIT = null, TICON_KEY = '';
 function pThemes() {
-  return api('theme_list').then(function (d) {
+  return Promise.all([api('theme_list'), api('rank_look').catch(function () { return { look: {} }; })]).then(function (r) {
+    var d = r[0];
     THEMES = d.themes || [];
     THEME_ACTIVE = d.active || '';
+    RLOOK = r[1].look || {};
     drawThemes();
   });
+}
+var RLOOK = {}, RLOOK_KEY = '';
+function rankLookCard() {
+  var slot = function (k, title, sub) {
+    var cur = RLOOK[k] || '';
+    return '<div style="width:90px;text-align:center;font-size:11px">' +
+      '<div onclick="rankPick(&quot;' + k + '&quot;)" style="width:80px;height:' + (k === 'bg' ? 140 : 80) + 'px;margin:0 auto 4px;border-radius:12px;background:#f1ecfb;display:flex;align-items:center;justify-content:center;overflow:hidden;cursor:pointer;border:1px dashed #b9a6ea">' +
+      (cur ? (isSvga(cur) ? '<b style="color:#7b2ff7">SVGA</b>' : '<img src="' + esc(cur) + '" style="width:100%;height:100%;object-fit:' + (k === 'bg' ? 'cover' : 'contain') + '">') : '<span style="font-size:22px;color:#b9a6ea">+</span>') +
+      '</div><b>' + title + '</b><div style="color:#888">' + sub + '</div>' +
+      (cur ? '<a href="#" onclick="RLOOK[&quot;' + k + '&quot;]=&quot;&quot;;rankLookSave();return false" style="color:#c0392b">remove</a>' : '') + '</div>';
+  };
+  return '<div class="card"><h2>Ranking page</h2><div class="sub">Background picture and the frames of TOP 1, TOP 2 and TOP 3. ' +
+    'Frames: PNG with a see-through middle, or moving SVGA. Empty = the app&#39;s own golden design.</div>' +
+    '<div style="display:flex;flex-wrap:wrap;gap:12px">' + slot('bg', 'Background', 'tall picture') + slot('f1', 'TOP 1 frame', 'gold') +
+    slot('f2', 'TOP 2 frame', 'silver') + slot('f3', 'TOP 3 frame', 'bronze') + '</div>' +
+    '<input type="file" id="rk_file" accept="*/*" style="display:none" onchange="rankFile(this)"></div>';
+}
+function rankPick(k) { RLOOK_KEY = k; var f = $('rk_file'); f.value = ''; f.click(); }
+function rankFile(inp) {
+  var f = inp.files && inp.files[0];
+  if (!f || !RLOOK_KEY) return;
+  var k = RLOOK_KEY;
+  if (k === 'bg') {
+    if (!/^image[/]/.test(f.type) && !/[.](png|jpg|jpeg|webp)$/i.test(f.name)) { toast('Choose a picture'); return; }
+    toast('Preparing picture...');
+    var img = new Image(), url = URL.createObjectURL(f);
+    img.onload = function () {
+      var w = Math.min(1080, img.width), h = Math.round(img.height * w / img.width);
+      var c = document.createElement('canvas'); c.width = w; c.height = h;
+      c.getContext('2d').drawImage(img, 0, 0, w, h);
+      URL.revokeObjectURL(url);
+      toast('Uploading...');
+      api('upload_asset', { name: 'rankbg.jpg', data: c.toDataURL('image/jpeg', 0.85) }).then(function (d) {
+        RLOOK.bg = d.url; rankLookSave();
+      }).catch(function (e) { toast(e.message); });
+    };
+    img.onerror = function () { toast('Could not open this picture'); };
+    img.src = url;
+    return;
+  }
+  if (!/[.](png|webp|svga)$/i.test(f.name)) { toast('Only PNG, WEBP or SVGA'); return; }
+  if (f.size > 3000000) { toast('File is too big (max 3 MB)'); return; }
+  var r = new FileReader();
+  toast('Uploading...');
+  r.onload = function () {
+    api('upload_asset', { name: f.name.toLowerCase(), data: String(r.result) }).then(function (d) {
+      RLOOK[k] = d.url; rankLookSave();
+    }).catch(function (e) { toast(e.message); });
+  };
+  r.readAsDataURL(f);
+}
+function rankLookSave() {
+  api('rank_look_save', { look: RLOOK }).then(function (d) { RLOOK = d.look; toast('Ranking page saved'); drawThemes(); })
+    .catch(function (e) { toast(e.message); });
 }
 function themeCard(id, name, bg, dim, count) {
   var on = THEME_ACTIVE === id;
@@ -2446,6 +2516,7 @@ function drawThemes() {
   h += themeCard('', 'Default (normal)', '', 0, 0);
   THEMES.forEach(function (t) { h += themeCard(t.id, t.name, t.bg, t.dim || 0, Object.keys(t.icons || {}).length); });
   h += '</div>';
+  h += rankLookCard();
   h += '<input type="file" id="th_file" accept="image/*,.svga" style="display:none" onchange="themeIconFile(this)">' +
     '<input type="file" id="th_bgfile" accept="image/*" style="display:none" onchange="themeBgFile(this)">';
   $('main').innerHTML = h;

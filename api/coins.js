@@ -395,6 +395,134 @@ function makeBadges(store, hosting, reseller) {
   return out;
 }
 
+// ---------- ranking (Wealth / Charm / Room / Agency) ----------
+//
+// rank/<board>/<period key>/<id> = coins          board: wealth | charm | room | agency
+// rankby/<board>/<period key>/<id>/<uid> = coins  (who gave them, for the 3 small photos)
+// period keys in Bangladesh time: d2026-12-07, w2026-12-07 (Monday of the week), m2026-12
+const RANK_BOARDS = ['wealth', 'charm', 'room', 'agency'];
+
+function bdNow() { return new Date(Date.now() + 6 * 3600 * 1000); }
+
+function rankKeys() {
+  const t = bdNow();
+  const day = t.toISOString().slice(0, 10);
+  const back = (t.getUTCDay() + 6) % 7; // days since Monday
+  const mon = new Date(t.getTime() - back * 86400000).toISOString().slice(0, 10);
+  return { daily: 'd' + day, weekly: 'w' + mon, monthly: 'm' + day.slice(0, 7) };
+}
+
+// milliseconds until this period starts again (Bangladesh midnight)
+function rankLeft(period) {
+  const t = bdNow();
+  const start = Date.UTC(t.getUTCFullYear(), t.getUTCMonth(), t.getUTCDate());
+  let end = start + 86400000;
+  if (period === 'weekly') end = start + (7 - ((t.getUTCDay() + 6) % 7)) * 86400000;
+  if (period === 'monthly') end = Date.UTC(t.getUTCFullYear(), t.getUTCMonth() + 1, 1);
+  return Math.max(0, end - t.getTime());
+}
+
+async function agencyOfHost(hostUid) {
+  const h = (await db.ref('hosts/' + hostUid + '/agency').once('value')).val();
+  if (h && h !== 'owner') return String(h);
+  const own = (await db.ref('agencyOf/' + hostUid).once('value')).val();
+  return own ? String(own) : '';
+}
+
+// one gift: add the coins to all boards and periods in one write
+async function addRanking(sender, receiver, roomId, price) {
+  const keys = rankKeys();
+  const agency = await agencyOfHost(receiver);
+  const inc = admin.database.ServerValue.increment(price);
+  const up = {};
+  const add = (board, id, by) => {
+    Object.keys(keys).forEach((p) => {
+      up['rank/' + board + '/' + keys[p] + '/' + id] = inc;
+      up['rankby/' + board + '/' + keys[p] + '/' + id + '/' + by] = inc;
+    });
+  };
+  add('wealth', sender, receiver);
+  add('charm', receiver, sender);
+  add('room', roomId, sender);
+  if (agency) add('agency', agency, sender);
+  await db.ref().update(up);
+}
+
+async function userCard(uid) {
+  const u = (await db.ref('users/' + uid).once('value')).val() || {};
+  return {
+    uid,
+    name: typeof u.name === 'string' && u.name.trim() ? u.name.trim().slice(0, 30) : 'ATCLIVE User',
+    shortId: u.shortId ? String(u.shortId) : '',
+    country: typeof u.country === 'string' ? u.country : '',
+  };
+}
+
+async function rankEntry(board, key, id, score) {
+  if (board === 'agency') {
+    const a = (await db.ref('agencies/' + id).once('value')).val() || {};
+    const owner = a.owner ? await userCard(a.owner) : { uid: '', country: '' };
+    return { id, uid: owner.uid, name: (a.name || 'Agency ' + id).slice(0, 30), shortId: id, country: owner.country, score };
+  }
+  const c = await userCard(id);
+  return { id, uid: id, name: c.name, shortId: c.shortId, country: c.country, score };
+}
+
+async function topGivers(board, key, id) {
+  const v = (await db.ref('rankby/' + board + '/' + key + '/' + id).orderByValue().limitToLast(3).once('value')).val() || {};
+  return Object.keys(v).sort((x, y) => v[y] - v[x]).slice(0, 3);
+}
+
+async function ranking(uid, board, period) {
+  if (RANK_BOARDS.indexOf(board) < 0) board = 'wealth';
+  if (['daily', 'weekly', 'monthly'].indexOf(period) < 0) period = 'daily';
+  const key = rankKeys()[period];
+  const [snap, cfg] = await Promise.all([
+    db.ref('rank/' + board + '/' + key).orderByValue().limitToLast(50).once('value'),
+    db.ref('rank_config').once('value'),
+  ]);
+  const raw = snap.val() || {};
+  const ids = Object.keys(raw).sort((x, y) => raw[y] - raw[x]);
+  const list = await Promise.all(ids.map((id) => rankEntry(board, key, id, raw[id])));
+  await Promise.all(list.slice(0, 3).map(async (e) => { e.top = await topGivers(board, key, e.id); }));
+  // my own row
+  let myId = uid;
+  if (board === 'agency') myId = (await myAgencyCode(uid)) || (await agencyOfHost(uid));
+  let me = null;
+  if (myId) {
+    const pos = ids.indexOf(myId);
+    const score = pos >= 0 ? raw[myId] : ((await db.ref('rank/' + board + '/' + key + '/' + myId).once('value')).val() || 0);
+    me = Object.assign(await rankEntry(board, key, myId, score), { pos: pos >= 0 ? pos + 1 : 0 });
+  }
+  const c = cfg.val() || {};
+  return { ok: true, board, period, left: rankLeft(period), list, me,
+    look: { bg: c.bg || '', f1: c.f1 || '', f2: c.f2 || '', f3: c.f3 || '' } };
+}
+
+// ---------- live notification (push to every phone, topic "live") ----------
+async function liveNotify(uid, type) {
+  const cfg = (await db.ref('live_config/notify').once('value')).val();
+  if (cfg === false) return 'off';
+  const last = (await db.ref('notify_last/' + uid).once('value')).val();
+  if (typeof last === 'number' && Date.now() - last < 30 * 60000) return 'wait';
+  await db.ref('notify_last/' + uid).set(Date.now());
+  let name = (await db.ref('live_hosts/' + uid + '/name').once('value')).val();
+  if (typeof name !== 'string' || !name.trim()) name = await userName(uid);
+  name = name.trim().slice(0, 30);
+  await admin.messaging().send({
+    topic: 'live',
+    data: {
+      hostId: uid,
+      name,
+      type: type === 'audio' ? 'audio' : 'video',
+      title: name + ' is live now',
+      body: type === 'audio' ? 'Join the audio room on ATCLIVE' : 'Tap to watch the live on ATCLIVE',
+    },
+    android: { priority: 'high', ttl: 20 * 60 * 1000 },
+  });
+  return 'sent';
+}
+
 module.exports = async (req, res) => {
   if (req.method !== 'POST') {
     return res.status(405).json({ error: 'POST only' });
@@ -584,6 +712,7 @@ module.exports = async (req, res) => {
         require('./_pk.js').addGift(db, hostId, uid, gift.price).catch((e) => console.error('pk gift failed', e)),
         db.ref('wallets/' + uid + '/spent').transaction(add),
         db.ref('wallets/' + hostId + '/earned').transaction(add),
+        addRanking(uid, hostId, roomId, gift.price).catch((e) => console.error('ranking failed', e)),
       ]);
       const coins = (await db.ref('wallets/' + uid + '/coins').once('value')).val() || 0;
       return res.status(200).json({ ok: true, coins, anim: gift.anim || '' });
@@ -766,6 +895,10 @@ module.exports = async (req, res) => {
     }
 
     // can I go live right now? (asked every time GO LIVE is tapped)
+    if (body.action === 'ranking') {
+      return res.status(200).json(await ranking(uid, String(body.board || ''), String(body.period || '')));
+    }
+
     if (body.action === 'live_access') {
       const hosting = await hostingStatus(uid);
       return res.status(200).json({ ok: true, ...hosting, liveBanned: ban.liveBanned, ...(await liveAccess(uid)) });
@@ -781,7 +914,14 @@ module.exports = async (req, res) => {
           : access.canVideoLive || access.canAudioLive;
       if (!ok) return res.status(403).json({ error: 'live closed' });
       await db.ref('reward_live/' + uid).set({ start: admin.database.ServerValue.TIMESTAMP, type: type || 'video' });
-      return res.status(200).json({ ok: true });
+      let notify = '';
+      try {
+        notify = await liveNotify(uid, type);
+      } catch (e) {
+        console.error('live notify failed', e);
+        notify = 'error';
+      }
+      return res.status(200).json({ ok: true, notify });
     }
 
     // host: tell the server my live ended (adds live minutes for this month)
