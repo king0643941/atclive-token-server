@@ -154,7 +154,7 @@ const PERM_OF = {
   rewards: 'rewards', save_reward: 'rewards', set_reward_block: 'rewards',
   store_items: 'store', store_save: 'store', store_delete: 'store', store_give: 'store',
   store_take: 'store', user_items: 'store', upload_asset: 'store',
-  gift_list: 'store', gift_save: 'store', gift_delete: 'store', max_seats: 'users',
+  gift_list: 'store', gift_save: 'store', gift_delete: 'store', rocket_admin: 'store', rocket_save: 'store', max_seats: 'users',
   salary_plans: 'salary', salary_save: 'salary', salary_summary: 'salary', salary_pay: 'salary',
 };
 const ROLE_ACTIONS = {
@@ -599,6 +599,31 @@ async function handle(body, who) {
     const look = { bg: clean(l.bg), f1: clean(l.f1), f2: clean(l.f2), f3: clean(l.f3) };
     await db.ref('rank_config').set(look);
     return { ok: true, look };
+  }
+
+  // ----- Rocket Box: rules, pictures and the list of rockets -----
+  if (a === 'rocket_admin') {
+    const def = { on: true, fee: 20, minEach: 10, minTotal: 100, maxCount: 100, notifyMin: 5000, button: '', icon: '', anim: '' };
+    const [cfg, snap, all] = await Promise.all([val('rocket_config'), db.ref('rockets').orderByChild('ts').limitToLast(60).once('value'), loadAll()]);
+    const raw = snap.val() || {};
+    const list = Object.keys(raw).map((id) => {
+      const r = raw[id];
+      const got = r.got || {};
+      const who = Object.keys(got).sort((x, y) => got[y] - got[x]).map((u) => ({ name: person(all, u).name, shortId: person(all, u).shortId, coins: got[u] }));
+      return { id, ts: r.ts, from: person(all, r.from), room: r.roomName || '', total: r.total, fee: r.fee, count: r.count, taken: r.taken || 0, refund: r.refund || 0, done: !!r.done, who };
+    }).sort((x, y) => y.ts - x.ts);
+    return { ok: true, config: Object.assign(def, cfg || {}), list };
+  }
+  if (a === 'rocket_save') {
+    const c = body.config || {};
+    const n = (v, lo, hi, d) => { const x = parseInt(v, 10); return x >= lo && x <= hi ? x : d; };
+    const url = (v) => (typeof v === 'string' && /^https:\/\//.test(v) ? v.slice(0, 300) : '');
+    const cfg = {
+      on: c.on !== false, fee: n(c.fee, 0, 90, 20), minEach: n(c.minEach, 1, 100000, 10), minTotal: n(c.minTotal, 1, 100000000, 100),
+      maxCount: n(c.maxCount, 1, 500, 100), notifyMin: n(c.notifyMin, 0, 100000000, 5000), button: url(c.button), icon: url(c.icon), anim: url(c.anim),
+    };
+    await db.ref('rocket_config').set(cfg);
+    return { ok: true, config: cfg };
   }
 
   if (a === 'max_seats') {
@@ -1219,14 +1244,14 @@ var MENU_ALL = [
   { id: 'users', label: 'User Management', items: [
     ['users', 'Users', 'users'], ['live', 'Live', 'users'], ['livecontrol', 'Live Control', 'users'], ['reports', 'Reports', 'users'], ['hosts', 'Hosts', 'users'], ['agencies', 'Agencies', 'agencies'], ['traders', 'Coin Traders', 'traders']
   ] },
-  { id: 'engage', label: 'Engagement', items: [['rewards', 'Rewards', 'rewards'], ['store', 'Store', 'store'], ['gifts', 'Gifts', 'store']] },
+  { id: 'engage', label: 'Engagement', items: [['rewards', 'Rewards', 'rewards'], ['store', 'Store', 'store'], ['gifts', 'Gifts', 'store'], ['rockets', 'Rocket Box', 'store']] },
   { id: 'finance', label: 'Finance', items: [['coins', 'Edit Coins', 'master'], ['tx', 'Transactions', 'tx'], ['plans', 'Salary Plan', 'salary'], ['salary', 'Salary Summary', 'salary']] },
   { id: 'system', label: 'System', items: [['icons', 'App Icons', 'master'], ['banners', 'Banners', 'master'], ['appupdate', 'App Update', 'master'], ['themes', 'Themes', 'master'], ['games', 'Game Control', 'master'], ['team', 'Team Logins', 'master'], ['logout', 'Logout']] }
 ];
 var MENU = MENU_ALL;
 var TITLES = { dashboard: 'Dashboard', users: 'Users', live: 'Live', hosts: 'Hosts', agencies: 'Agencies',
   traders: 'Coin Traders', rewards: 'Rewards', store: 'Store', plans: 'Salary Plan', salary: 'Salary Summary', coins: 'Edit Coins', tx: 'Transactions',
-  team: 'Team Logins', icons: 'App Icons', banners: 'Banners', appupdate: 'App Update', games: 'Game Control', myagency: 'My Agency', mycoins: 'My Coins', livecontrol: 'Live Control', reports: 'Reports', gifts: 'Gifts', themes: 'Themes' };
+  team: 'Team Logins', icons: 'App Icons', banners: 'Banners', appupdate: 'App Update', games: 'Game Control', myagency: 'My Agency', mycoins: 'My Coins', livecontrol: 'Live Control', reports: 'Reports', gifts: 'Gifts', themes: 'Themes', rockets: 'Rocket Box' };
 function buildMenu() {
   if (ME.role === 'agency') { MENU = [{ id: 'myagency', label: 'My Agency', icon: '&#127970;' }, { id: 'logout', label: 'Logout', icon: '&#10162;' }]; return 'myagency'; }
   if (ME.role === 'reseller') { MENU = [{ id: 'mycoins', label: 'My Coins', icon: '&#129689;' }, { id: 'logout', label: 'Logout', icon: '&#10162;' }]; return 'mycoins'; }
@@ -1363,7 +1388,7 @@ function go(page) {
   $('main').innerHTML = '<div class="load">Loading...</div>';
   var f = { dashboard: pDashboard, users: pUsers, live: pLive, hosts: pHosts, agencies: pAgencies,
     traders: pTraders, rewards: pRewards, store: pStore, plans: pPlans, salary: pSalary, coins: pCoins, tx: pTx,
-    team: pTeam, icons: pIcons, banners: pBanners, appupdate: pAppUpdate, games: pGames, myagency: pMyAgency, mycoins: pMyCoins, livecontrol: pLiveControl, reports: pReports, gifts: pGifts, themes: pThemes }[page];
+    team: pTeam, icons: pIcons, banners: pBanners, appupdate: pAppUpdate, games: pGames, myagency: pMyAgency, mycoins: pMyCoins, livecontrol: pLiveControl, reports: pReports, gifts: pGifts, themes: pThemes, rockets: pRockets }[page];
   if (!f) { $('main').innerHTML = '<div class="card empty">Page not found</div>'; return; }
   f().catch(function (e) { $('main').innerHTML = '<div class="card empty">' + esc(e.message) + '</div>'; });
 }
@@ -2430,6 +2455,71 @@ function bnSave() {
 
 // ---------- themes ----------
 var THEMES = [], THEME_ACTIVE = '', TEDIT = null, TICON_KEY = '';
+// ---------- Rocket Box ----------
+var RCFG = {}, RLIST = [], RPIC_KEY = '';
+function pRockets() {
+  return api('rocket_admin').then(function (d) { RCFG = d.config; RLIST = d.list || []; drawRockets(); });
+}
+function drawRockets() {
+  var c = RCFG;
+  var num = function (id, label, v, sub) {
+    return '<label>' + label + (sub ? ' <small style="color:#888">' + sub + '</small>' : '') + '</label><input id="rk_' + id + '" inputmode="numeric" value="' + esc(String(v)) + '">';
+  };
+  var pic = function (k, title, sub) {
+    var cur = c[k] || '';
+    return '<div style="width:96px;text-align:center;font-size:11px"><div onclick="rocketPick(&quot;' + k + '&quot;)" style="width:80px;height:80px;margin:0 auto 4px;border-radius:12px;background:#f1ecfb;display:flex;align-items:center;justify-content:center;overflow:hidden;cursor:pointer;border:1px dashed #b9a6ea">' +
+      (cur ? (isSvga(cur) ? '<b style="color:#7b2ff7">SVGA</b>' : '<img src="' + esc(cur) + '" style="width:100%;height:100%;object-fit:contain">') : '<span style="font-size:22px;color:#b9a6ea">+</span>') +
+      '</div><b>' + title + '</b><div style="color:#888">' + sub + '</div>' +
+      (cur ? '<a href="#" onclick="RCFG[&quot;' + k + '&quot;]=&quot;&quot;;rocketSave();return false" style="color:#c0392b">remove</a>' : '') + '</div>';
+  };
+  var h = '<div class="card"><h2>Rocket Box</h2><div class="sub">A user puts coins in a rocket in a live. When the time ends, people in the room grab the coins: ' +
+    'the first gets the most, the last the least. Coins nobody grabs go back to the sender. The rocket also flies over every live room.</div>' +
+    '<label style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="rk_on" style="width:auto"' + (c.on ? ' checked' : '') + '> Rocket Box on</label>' +
+    '<div class="form">' + num('fee', 'App fee %', c.fee, 'taken from every rocket') + num('minEach', 'Each person gets at least', c.minEach, 'coins') +
+    num('minTotal', 'Rocket at least', c.minTotal, 'coins') + num('maxCount', 'Most people in one rocket', c.maxCount, '') +
+    num('notifyMin', 'Notification to every phone from', c.notifyMin, 'coins (0 = always)') + '</div>' +
+    '<button class="btn" style="width:100%;margin-top:12px" onclick="rocketSave()">Save rules</button></div>';
+  h += '<div class="card"><h2>Pictures</h2><div class="sub">Empty = the app&#39;s own rocket. PNG or moving SVGA.</div><div style="display:flex;flex-wrap:wrap;gap:12px">' +
+    pic('button', 'Button', 'in the live') + pic('icon', 'Small rocket', 'with the countdown') + pic('anim', 'Open animation', 'full screen SVGA') + '</div>' +
+    '<input type="file" id="rk_file" accept="*/*" style="display:none" onchange="rocketFile(this)"></div>';
+  h += '<div class="card"><h2>Rockets<span class="badge" style="background:#eeedfe;color:#4a3fb0">' + RLIST.length + '</span></h2><div style="height:10px"></div>';
+  if (!RLIST.length) h += '<div class="empty">No rockets yet</div>';
+  else {
+    h += '<div class="wrap"><table class="tbl"><tr><th>When</th><th>Sent by</th><th>Live</th><th>Coins</th><th>Fee</th><th>Grabbed</th><th>Back</th></tr>';
+    RLIST.forEach(function (r) {
+      var who = r.who.map(function (w) { return esc(w.name) + ' ' + fmt(w.coins); }).join('<br>') || '-';
+      h += '<tr><td>' + esc(when(r.ts)) + '</td><td>' + esc(r.from.name) + '<br><small>ID ' + esc(r.from.shortId || '') + '</small></td><td>' + esc(r.room) + '</td><td>' + fmt(r.total) + '</td><td>' + fmt(r.fee) + '</td>' +
+        '<td>' + r.taken + '/' + r.count + '<br><small>' + who + '</small></td><td>' + (r.done ? fmt(r.refund) : 'live') + '</td></tr>';
+    });
+    h += '</table></div>';
+  }
+  $('main').innerHTML = h + '</div>';
+}
+function rocketRead() {
+  if (!$('rk_fee')) return;
+  ['fee', 'minEach', 'minTotal', 'maxCount', 'notifyMin'].forEach(function (k) { RCFG[k] = $('rk_' + k).value; });
+  RCFG.on = $('rk_on').checked;
+}
+function rocketSave() {
+  rocketRead();
+  api('rocket_save', { config: RCFG }).then(function (d) { RCFG = d.config; toast('Rocket Box saved'); drawRockets(); })
+    .catch(function (e) { toast(e.message); });
+}
+function rocketPick(k) { rocketRead(); RPIC_KEY = k; var f = $('rk_file'); f.value = ''; f.click(); }
+function rocketFile(inp) {
+  var f = inp.files && inp.files[0];
+  if (!f || !RPIC_KEY) return;
+  if (!/[.](png|webp|svga)$/i.test(f.name)) { toast('Only PNG, WEBP or SVGA'); return; }
+  if (f.size > 3000000) { toast('File is too big (max 3 MB)'); return; }
+  var k = RPIC_KEY, r = new FileReader();
+  toast('Uploading...');
+  r.onload = function () {
+    api('upload_asset', { name: f.name.toLowerCase(), data: String(r.result) }).then(function (d) { RCFG[k] = d.url; rocketSave(); })
+      .catch(function (e) { toast(e.message); });
+  };
+  r.readAsDataURL(f);
+}
+
 function pThemes() {
   return Promise.all([api('theme_list'), api('rank_look').catch(function () { return { look: {} }; })]).then(function (r) {
     var d = r[0];

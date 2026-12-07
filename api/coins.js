@@ -523,6 +523,55 @@ async function liveNotify(uid, type) {
   return 'sent';
 }
 
+// ---------- Rocket Box (coins in a rocket, people in the live grab them) ----------
+//
+// rocket_config            = { on, fee, minEach, minTotal, maxCount, notifyMin, button, icon, anim }
+// rockets/<id>             = { room, from, fromName, roomName, total, fee, net, count, shares[], taken, got{uid:coins}, openAt, endAt, done, refund }
+// room_rocket/<room>/<id>  = what the live room shows (small rocket + countdown)
+// rocket_news              = the last rocket, flies over every live room and the home page
+const ROCKET_DEFAULT = { on: true, fee: 20, minEach: 10, minTotal: 100, maxCount: 100, notifyMin: 5000, button: '', icon: '', anim: '' };
+const ROCKET_GRAB_TIME = 90 * 1000;
+
+async function rocketCfg() {
+  const v = (await db.ref('rocket_config').once('value')).val() || {};
+  return Object.assign({}, ROCKET_DEFAULT, v);
+}
+
+// first grabber gets the most, the next less, the last the least; the shares add up to net exactly
+function rocketShares(net, count, minEach) {
+  const extra = net - minEach * count;
+  const w = [];
+  for (let i = 0; i < count; i++) w.push((count - i) * (0.7 + Math.random() * 0.6));
+  w.sort((a, b) => b - a);
+  const sum = w.reduce((a, b) => a + b, 0);
+  const shares = w.map((x) => minEach + Math.floor(extra * x / sum));
+  const given = shares.reduce((a, b) => a + b, 0);
+  shares[0] += net - given;
+  return shares;
+}
+
+// time is over or all shares taken: coins nobody grabbed go back to the sender
+async function finishRocket(id) {
+  const ref = db.ref('rockets/' + id);
+  let left = 0;
+  let from = null;
+  const tx = await ref.transaction((cur) => {
+    left = 0;
+    from = null;
+    if (!cur) return cur;
+    if (cur.done) return;
+    const sh = cur.shares || [];
+    for (let i = cur.taken || 0; i < sh.length; i++) left += sh[i];
+    cur.done = true;
+    cur.refund = left;
+    from = cur.from;
+    return cur;
+  });
+  if (tx.committed && from && left > 0) await addCoins(from, left);
+  const r = tx.snapshot.val();
+  if (r && r.room) await db.ref('room_rocket/' + r.room + '/' + id).remove();
+}
+
 module.exports = async (req, res) => {
   if (req.method !== 'POST') {
     return res.status(405).json({ error: 'POST only' });
@@ -895,6 +944,112 @@ module.exports = async (req, res) => {
     }
 
     // can I go live right now? (asked every time GO LIVE is tapped)
+    // ----- Rocket Box -----
+    if (body.action === 'rocket_config') {
+      const c = await rocketCfg();
+      return res.status(200).json({ ok: true, config: c });
+    }
+
+    if (body.action === 'rocket_send') {
+      const cfg = await rocketCfg();
+      if (!cfg.on) return res.status(403).json({ error: 'Rocket Box is closed right now' });
+      const room = typeof body.roomId === 'string' ? body.roomId : '';
+      const total = parseInt(body.total, 10);
+      const count = parseInt(body.count, 10);
+      const delay = [30, 60, 120].indexOf(parseInt(body.delay, 10)) >= 0 ? parseInt(body.delay, 10) : 30;
+      const live = room ? await db.ref('live_hosts/' + room).once('value') : null;
+      if (!live || !live.exists()) return res.status(400).json({ error: 'This live has ended' });
+      if (!(total >= cfg.minTotal)) return res.status(400).json({ error: 'At least ' + cfg.minTotal + ' coins' });
+      if (!(count >= 1 && count <= cfg.maxCount)) return res.status(400).json({ error: 'People: 1 to ' + cfg.maxCount });
+      const fee = Math.floor(total * cfg.fee / 100);
+      const net = total - fee;
+      if (net < count * cfg.minEach) {
+        return res.status(400).json({ error: 'Too few coins: each person needs at least ' + cfg.minEach + ' coins after the fee' });
+      }
+      if (!(await takeCoins(uid, total))) return res.status(402).json({ error: 'not enough coins' });
+      const shares = rocketShares(net, count, cfg.minEach);
+      const now = Date.now();
+      const openAt = now + delay * 1000;
+      const endAt = openAt + ROCKET_GRAB_TIME;
+      const lv = live.val() || {};
+      const fromName = body.name ? cleanName(body.name) : await userName(uid);
+      const roomName = typeof lv.name === 'string' && lv.name.trim() ? lv.name.trim().slice(0, 30) : 'Host';
+      const ref = db.ref('rockets').push();
+      const id = ref.key;
+      await ref.set({ room, from: uid, fromName, roomName, total, fee, net, count, shares, taken: 0, openAt, endAt, done: false, ts: now });
+      await Promise.all([
+        db.ref('room_rocket/' + room + '/' + id).set({ fromName, total, count, openAt, endAt }),
+        db.ref('rocket_news').set({ id, room, roomName, fromName, total, ts: now }),
+      ]);
+      if (total >= cfg.notifyMin) {
+        try {
+          await admin.messaging().send({
+            topic: 'live',
+            data: {
+              hostId: room,
+              type: 'rocket',
+              title: fromName + ' sent a Rocket Box',
+              body: total + ' coins in ' + roomName + '\'s live - tap to grab',
+            },
+            android: { priority: 'high', ttl: 5 * 60 * 1000 },
+          });
+        } catch (e) {
+          console.error('rocket notify failed', e);
+        }
+      }
+      const coins = (await db.ref('wallets/' + uid + '/coins').once('value')).val() || 0;
+      return res.status(200).json({ ok: true, id, coins, openAt, endAt });
+    }
+
+    if (body.action === 'rocket_grab') {
+      const id = String(body.id || '').replace(/[^A-Za-z0-9_-]/g, '');
+      const ref = db.ref('rockets/' + id);
+      const r = id ? (await ref.once('value')).val() : null;
+      if (!r) return res.status(404).json({ error: 'Rocket not found' });
+      const now = Date.now();
+      if (now < r.openAt) return res.status(400).json({ error: 'not open yet', wait: r.openAt - now });
+      if (r.done || now > r.endAt) {
+        await finishRocket(id);
+        return res.status(200).json({ ok: true, amount: 0, over: true });
+      }
+      let amount = 0;
+      let already = false;
+      const tx = await ref.transaction((cur) => {
+        amount = 0;
+        already = false;
+        if (!cur) return cur;
+        cur.got = cur.got || {};
+        if (cur.got[uid]) {
+          already = true;
+          amount = cur.got[uid];
+          return;
+        }
+        const i = cur.taken || 0;
+        if (cur.done || i >= cur.count) return;
+        amount = cur.shares[i];
+        cur.got[uid] = amount;
+        cur.taken = i + 1;
+        return cur;
+      });
+      if (tx.committed && amount > 0 && !already) {
+        await addCoins(uid, amount);
+      }
+      const after = tx.snapshot.val() || r;
+      if ((after.taken || 0) >= after.count) await finishRocket(id);
+      const coins = (await db.ref('wallets/' + uid + '/coins').once('value')).val() || 0;
+      return res.status(200).json({
+        ok: true, amount, already, coins, fromName: r.fromName,
+        taken: after.taken || 0, count: after.count, over: amount === 0 && !already,
+      });
+    }
+
+    if (body.action === 'rocket_finish') {
+      const id = String(body.id || '').replace(/[^A-Za-z0-9_-]/g, '');
+      const r = id ? (await db.ref('rockets/' + id).once('value')).val() : null;
+      if (r && !r.done && (Date.now() > r.endAt || (r.taken || 0) >= r.count)) await finishRocket(id);
+      return res.status(200).json({ ok: true });
+    }
+
     if (body.action === 'ranking') {
       return res.status(200).json(await ranking(uid, String(body.board || ''), String(body.period || '')));
     }
