@@ -145,7 +145,7 @@ const PERMS = ['users', 'agencies', 'traders', 'tx', 'rewards', 'store', 'salary
 const PERM_OF = {
   users: 'users', live: 'users', hosts: 'users', balance: 'users', set_ban: 'users',
   set_device_ban: 'users', devices: 'users', set_host: 'users',
-  live_control: 'users', live_config_save: 'users', video_call_level: 'users', pk_config: 'users', pk_save: 'users', set_live_perm: 'users',
+  live_control: 'users', live_config_save: 'users', msg_level: 'users', video_call_level: 'users', pk_config: 'users', pk_save: 'users', set_live_perm: 'users',
   reports: 'users', report_done: 'users',
   agencies: 'agencies', agency_hosts: 'agencies', make_agency: 'agencies', remove_agency: 'agencies',
   create_agency_full: 'agencies',
@@ -576,7 +576,7 @@ async function handle(body, who) {
     const [cfg, perms, all] = await Promise.all([val('live_config'), val('live_perms'), loadAll()]);
     const c = cfg || {};
     const list = Object.keys(perms || {}).filter((u) => perms[u] === true).map((u) => person(all, u));
-    return { ok: true, audio: c.audio !== false, video: c.video !== false, videoCallLevel: Number.isInteger(c.videoCallLevel) ? c.videoCallLevel : 5, maxSeats: [2, 4, 6, 9].indexOf(c.maxSeats) >= 0 ? c.maxSeats : 9, notify: c.notify !== false, users: list };
+    return { ok: true, audio: c.audio !== false, video: c.video !== false, videoCallLevel: Number.isInteger(c.videoCallLevel) ? c.videoCallLevel : 5, maxSeats: [2, 4, 6, 9].indexOf(c.maxSeats) >= 0 ? c.maxSeats : 9, notify: c.notify !== false, msgLevel: Number.isInteger(c.msgLevel) ? c.msgLevel : 6, users: list };
   }
 
   if (a === 'pk_config') {
@@ -631,6 +631,13 @@ async function handle(body, who) {
     if ([2, 4, 6, 9].indexOf(n) < 0) return { status: 400, error: 'Seats must be 2, 4, 6 or 9' };
     await db.ref('live_config/maxSeats').set(n);
     return { ok: true, seats: n };
+  }
+
+  if (a === 'msg_level') {
+    const lv = parseInt(body.level, 10);
+    if (!(lv >= 1 && lv <= 10)) return { status: 400, error: 'Level must be 1 to 10' };
+    await db.ref('live_config/msgLevel').set(lv);
+    return { ok: true, level: lv };
   }
 
   if (a === 'video_call_level') {
@@ -1559,6 +1566,10 @@ function pLiveControl() {
       'Levels: Lv 2 = 10,000 coins sent in gifts, Lv 3 = 50,000, Lv 4 = 200,000, Lv 5 = 500,000, Lv 6 = 1M, Lv 7 = 2M, Lv 8 = 5M, Lv 9 = 10M, Lv 10 = 20M.</div>' +
       '<div style="display:flex;gap:8px;align-items:center">From Lv <input id="vclv" inputmode="numeric" style="width:80px" value="' + d.videoCallLevel + '">' +
       '<button class="btn g sm" style="margin-left:auto" onclick="saveVcLevel()">Save</button></div></div>' +
+      '<div class="card"><h2>Private messages</h2><div class="sub">To start a new chat a user needs at least this level. ' +
+      'Replies are always allowed, and hosts, agencies, resellers and admins can always send. Lv 6 = 1M coins sent in gifts, Lv 7 = 2M, Lv 10 = 20M.</div>' +
+      '<div style="display:flex;gap:8px;align-items:center">From Lv <input id="msglv" inputmode="numeric" style="width:80px" value="' + d.msgLevel + '">' +
+      '<button class="btn g sm" style="margin-left:auto" onclick="saveMsgLevel()">Save</button></div></div>' +
       '<div class="card"><h2>Multi guest seats</h2><div class="sub">Most seats a video host can open (host + guests). More seats use more video data.</div>' +
       '<div class="bar" style="margin:0">' + [2, 4, 6, 9].map(function (n) {
         return '<button class="btn ' + (d.maxSeats === n ? '' : 'l') + ' sm" onclick="saveMaxSeats(' + n + ')">' + n + ' seats</button>';
@@ -1602,6 +1613,10 @@ function savePk() {
 }
 function saveMaxSeats(n) {
   api('max_seats', { seats: n }).then(function (d) { toast('Up to ' + d.seats + ' seats'); go('livecontrol'); })
+    .catch(function (e) { toast(e.message); });
+}
+function saveMsgLevel() {
+  api('msg_level', { level: $('msglv').value }).then(function (d) { toast('Messages from Lv ' + d.level); })
     .catch(function (e) { toast(e.message); });
 }
 function saveVcLevel() {

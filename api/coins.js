@@ -944,6 +944,139 @@ module.exports = async (req, res) => {
     }
 
     // can I go live right now? (asked every time GO LIVE is tapped)
+    // ----- profile card (tap on anyone) -----
+    if (body.action === 'card') {
+      const t = String(body.uid || '');
+      if (!/^[A-Za-z0-9_-]{6,64}$/.test(t)) return res.status(400).json({ error: 'bad user' });
+      const month = rankKeys().monthly;
+      const [us, ws, hosting, store, rs, lv, st, fo, top] = await Promise.all([
+        db.ref('users/' + t).once('value'), db.ref('wallets/' + t).once('value'), hostingStatus(t), myStore(t),
+        db.ref('resellers/' + t).once('value'), db.ref('live_hosts/' + t + '/isLive').once('value'),
+        db.ref('follow_stats/' + t).once('value'), db.ref('follows/' + uid + '/' + t).once('value'),
+        db.ref('rankby/charm/' + month + '/' + t).orderByValue().limitToLast(3).once('value'),
+      ]);
+      const u = us.val() || {};
+      const w = ws.val() || {};
+      const stats = st.val() || {};
+      const topRaw = top.val() || {};
+      const topIds = Object.keys(topRaw).sort((x, y) => topRaw[y] - topRaw[x]);
+      const topList = await Promise.all(topIds.map(async (id) => ({ uid: id, name: await userName(id) })));
+      const code = hosting.hostAgency && hosting.hostAgency !== 'owner' ? hosting.hostAgency : hosting.agencyCode;
+      let agency = null;
+      if (code) {
+        const a = (await db.ref('agencies/' + code).once('value')).val() || {};
+        agency = { code: String(code), name: String(a.name || 'Agency ' + code).slice(0, 30), owner: a.owner || '' };
+      }
+      return res.status(200).json({
+        ok: true,
+        uid: t,
+        name: typeof u.name === 'string' && u.name.trim() ? u.name.trim().slice(0, 30) : 'ATCLIVE User',
+        shortId: String(w.shortId || u.shortId || ''),
+        country: typeof u.country === 'string' ? u.country : '',
+        level: levelOf(typeof w.spent === 'number' ? w.spent : 0),
+        badges: makeBadges(store, hosting, rs.val() === true),
+        frame: store.frame && store.frame.image ? store.frame.image : '',
+        vip: store.vip ? store.vip.name || 'VIP' : '',
+        received: typeof w.earned === 'number' ? w.earned : 0,
+        followers: Math.max(0, stats.followers || 0),
+        following: Math.max(0, stats.following || 0),
+        isFollowing: fo.exists(),
+        live: lv.val() === true,
+        top: topList,
+        agency,
+      });
+    }
+
+    // ----- follow -----
+    if (body.action === 'follow') {
+      const t = String(body.uid || '');
+      if (!/^[A-Za-z0-9_-]{6,64}$/.test(t) || t === uid) return res.status(400).json({ error: 'bad user' });
+      const on = body.on === true;
+      const cur = (await db.ref('follows/' + uid + '/' + t).once('value')).exists();
+      if (on !== cur) {
+        const inc = admin.database.ServerValue.increment(on ? 1 : -1);
+        await db.ref().update({
+          ['follows/' + uid + '/' + t]: on ? true : null,
+          ['followers/' + t + '/' + uid]: on ? true : null,
+          ['follow_stats/' + t + '/followers']: inc,
+          ['follow_stats/' + uid + '/following']: inc,
+        });
+      }
+      const n = (await db.ref('follow_stats/' + t + '/followers').once('value')).val() || 0;
+      return res.status(200).json({ ok: true, following: on, followers: Math.max(0, n) });
+    }
+
+    if (body.action === 'following') {
+      const v = (await db.ref('follows/' + uid).once('value')).val() || {};
+      return res.status(200).json({ ok: true, uids: Object.keys(v).slice(0, 1000) });
+    }
+
+    // ----- private messages -----
+    // dm/<a_b>/<id> = { from, text, ts }   (a_b = the two uids, sorted)
+    // dm_list/<me>/<other> = { name, last, ts, unread, canReply }
+    if (body.action === 'msg_send') {
+      const to = String(body.to || '');
+      const text = typeof body.text === 'string' ? body.text.trim().slice(0, 500) : '';
+      if (!/^[A-Za-z0-9_-]{6,64}$/.test(to) || to === uid) return res.status(400).json({ error: 'bad user' });
+      if (!text) return res.status(400).json({ error: 'empty' });
+      const [toUser, blockedMe, iBlocked, mine, last, cfg, spentS, hostS, agS, rsS] = await Promise.all([
+        db.ref('users/' + to + '/name').once('value'), db.ref('blocks/' + to + '/' + uid).once('value'),
+        db.ref('blocks/' + uid + '/' + to).once('value'), db.ref('dm_list/' + uid + '/' + to + '/canReply').once('value'),
+        db.ref('msg_last/' + uid).once('value'), db.ref('live_config/msgLevel').once('value'),
+        db.ref('wallets/' + uid + '/spent').once('value'), db.ref('hosts/' + uid).once('value'),
+        db.ref('agencyOf/' + uid).once('value'), db.ref('resellers/' + uid).once('value'),
+      ]);
+      if (!toUser.exists()) return res.status(404).json({ error: 'User not found' });
+      if (blockedMe.exists()) return res.status(403).json({ error: 'You can\'t message this user' });
+      if (iBlocked.exists()) return res.status(403).json({ error: 'Unblock this user first' });
+      const now = Date.now();
+      if (typeof last.val() === 'number' && now - last.val() < 700) return res.status(429).json({ error: 'Too fast' });
+      const need = Number.isInteger(cfg.val()) ? cfg.val() : 6;
+      const level = levelOf(typeof spentS.val() === 'number' ? spentS.val() : 0);
+      let allowed = level >= need || mine.val() === true || hostS.exists() || !!agS.val() || rsS.val() === true;
+      if (!allowed) {
+        const roles = (await myStore(uid)).roles || [];
+        allowed = roles.some((r) => r === 'CEO' || r === 'Super Admin' || r === 'Admin');
+      }
+      if (!allowed) return res.status(403).json({ error: 'level', need, level });
+      const tid = [uid, to].sort().join('_');
+      const myName = await userName(uid);
+      const toName = typeof toUser.val() === 'string' ? toUser.val().slice(0, 30) : 'ATCLIVE User';
+      const short = text.slice(0, 80);
+      await db.ref('dm/' + tid).push({ from: uid, text, ts: now });
+      await db.ref().update({
+        ['dm_list/' + uid + '/' + to + '/name']: toName,
+        ['dm_list/' + uid + '/' + to + '/last']: short,
+        ['dm_list/' + uid + '/' + to + '/ts']: now,
+        ['dm_list/' + uid + '/' + to + '/unread']: 0,
+        ['dm_list/' + to + '/' + uid + '/name']: myName,
+        ['dm_list/' + to + '/' + uid + '/last']: short,
+        ['dm_list/' + to + '/' + uid + '/ts']: now,
+        ['dm_list/' + to + '/' + uid + '/unread']: admin.database.ServerValue.increment(1),
+        ['dm_list/' + to + '/' + uid + '/canReply']: true,
+        ['msg_last/' + uid]: now,
+      });
+      return res.status(200).json({ ok: true, ts: now });
+    }
+
+    // can I start a chat with this person? (for the lock screen)
+    if (body.action === 'msg_can') {
+      const to = String(body.to || '');
+      const [mine, cfg, spentS, hostS, agS, rsS] = await Promise.all([
+        db.ref('dm_list/' + uid + '/' + to + '/canReply').once('value'), db.ref('live_config/msgLevel').once('value'),
+        db.ref('wallets/' + uid + '/spent').once('value'), db.ref('hosts/' + uid).once('value'),
+        db.ref('agencyOf/' + uid).once('value'), db.ref('resellers/' + uid).once('value'),
+      ]);
+      const need = Number.isInteger(cfg.val()) ? cfg.val() : 6;
+      const level = levelOf(typeof spentS.val() === 'number' ? spentS.val() : 0);
+      let can = level >= need || mine.val() === true || hostS.exists() || !!agS.val() || rsS.val() === true;
+      if (!can) {
+        const roles = (await myStore(uid)).roles || [];
+        can = roles.some((r) => r === 'CEO' || r === 'Super Admin' || r === 'Admin');
+      }
+      return res.status(200).json({ ok: true, can, need, level });
+    }
+
     // ----- Rocket Box -----
     if (body.action === 'rocket_config') {
       const c = await rocketCfg();
