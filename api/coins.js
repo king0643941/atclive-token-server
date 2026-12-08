@@ -321,7 +321,18 @@ async function autoLiveReward(uid, audio, totalMinutes) {
     type: audio ? 'reward_live_audio' : 'reward_live', to: uid, amount,
     ts: admin.database.ServerValue.TIMESTAMP,
   });
+  await rewardDay(uid, amount, audio);
   return amount;
+}
+
+// reward_day/<uid>/<day> = live reward coins that day (Live Record "Reward")
+async function rewardDay(uid, amount, audio) {
+  try {
+    await db.ref('reward_day/' + uid + '/' + dayKey()).transaction((c) => (typeof c === 'number' ? c : 0) + amount);
+    await logI(uid, 'reward', amount, audio ? 'Audio live reward' : 'Live reward');
+  } catch (e) {
+    console.error('reward day failed', e);
+  }
 }
 
 async function claimToday(uid, kind) {
@@ -375,7 +386,72 @@ async function myStore(uid) {
     equipped: eq[items[id].type] === id && !!owned[id],
   })).sort((a, b) => a.price - b.price);
   const roles = Object.keys(ROLE_ITEMS).filter((id) => owned[id]).map((id) => ROLE_ITEMS[id]);
-  return { items: list, frame: pick('frame'), entry: pick('entry'), vip, roles };
+  vip = await autoVip(uid, vip);
+  const extra = await myBadges(uid);
+  return { items: list, frame: pick('frame'), entry: pick('entry'), vip, roles, extra };
+}
+
+// ---------- VIP from total recharge ----------
+// vip_config = { steps: [200000, 300000, ...], images: { 1: url, ... } }
+// vip_manual/<uid> = VIP level the owner gave on the dashboard (0 or missing = none)
+const VIP_STEPS = [200000, 300000, 400000, 500000, 600000, 700000, 800000, 900000, 1000000, 1100000];
+let VIP_CFG = null;
+let VIP_CFG_TS = 0;
+async function vipCfg() {
+  if (VIP_CFG && Date.now() - VIP_CFG_TS < 60000) return VIP_CFG;
+  const c = (await db.ref('vip_config').once('value')).val() || {};
+  let steps = Array.isArray(c.steps) ? c.steps.map((x) => parseInt(x, 10)).filter((x) => x > 0) : [];
+  if (!steps.length) steps = VIP_STEPS.slice();
+  VIP_CFG = { steps, images: c.images && typeof c.images === 'object' ? c.images : {} };
+  VIP_CFG_TS = Date.now();
+  return VIP_CFG;
+}
+function vipNum(name) {
+  const m = /(\d+)/.exec(String(name || ''));
+  return m ? parseInt(m[1], 10) : 1;
+}
+async function vipLevel(uid) {
+  const [r, m, cfg] = await Promise.all([
+    db.ref('wallets/' + uid + '/recharged').once('value'),
+    db.ref('vip_manual/' + uid).once('value'),
+    vipCfg(),
+  ]);
+  const rech = typeof r.val() === 'number' ? r.val() : 0;
+  let lv = 0;
+  cfg.steps.forEach((s, i) => { if (rech >= s) lv = i + 1; });
+  const man = parseInt(m.val(), 10) || 0;
+  return { level: Math.max(lv, man), recharged: rech, steps: cfg.steps, images: cfg.images };
+}
+// the higher one wins: a VIP bought in the store or the VIP from recharge / owner
+async function autoVip(uid, bought) {
+  try {
+    const v = await vipLevel(uid);
+    if (!v.level) return bought;
+    if (bought && vipNum(bought.name) >= v.level) return bought;
+    return { id: 'auto_vip', name: 'VIP ' + v.level, image: String(v.images[v.level] || ''), expires: 0 };
+  } catch (e) {
+    console.error('auto vip failed', e);
+    return bought;
+  }
+}
+
+// ---------- badges the owner gives on the dashboard ----------
+// badge_config/<id> = { name, image }    user_badges/<uid>/<id> = true
+async function myBadges(uid) {
+  try {
+    const [mine, cfg] = await Promise.all([
+      db.ref('user_badges/' + uid).once('value'),
+      db.ref('badge_config').once('value'),
+    ]);
+    const m = mine.val() || {};
+    const c = cfg.val() || {};
+    return Object.keys(m).filter((id) => m[id] && c[id]).map((id) => ({
+      id, name: String(c[id].name || 'Badge').slice(0, 20), image: String(c[id].image || ''),
+    }));
+  } catch (e) {
+    console.error('badges failed', e);
+    return [];
+  }
 }
 
 // role frames also give a badge (shown before the name when entering a live)
@@ -392,6 +468,7 @@ function makeBadges(store, hosting, reseller) {
   if (hosting.isHost) set.add('Host');
   const out = store.vip ? [store.vip.name || 'VIP'] : [];
   BADGE_ORDER.forEach((b) => { if (set.has(b)) out.push(b); });
+  (store.extra || []).forEach((b) => { if (out.indexOf(b.name) < 0) out.push(b.name); });
   return out;
 }
 
@@ -567,9 +644,50 @@ async function finishRocket(id) {
     from = cur.from;
     return cur;
   });
-  if (tx.committed && from && left > 0) await addCoins(from, left);
+  if (tx.committed && from && left > 0) {
+    await addCoins(from, left);
+    await logW(from, 'rocket', left, 'Rocket Box back');
+  }
   const r = tx.snapshot.val();
   if (r && r.room) await db.ref('room_rocket/' + r.room + '/' + id).remove();
+}
+
+// ---------- wallet + income history ----------
+// wlog/<uid>/<push> = { t, a, n, ts }  coins in the wallet (a > 0 in, a < 0 out)
+// ilog/<uid>/<push> = { t, a, n, ts }  income (gifts received, live rewards)
+// income_kind/<month>/<uid>/<kind> = coins this month by kind (gift | reward)
+// wallets/<uid>/recharged = all coins recharged (makes the VIP level)
+function logW(uid, t, a, n) {
+  if (!uid || !a) return Promise.resolve();
+  return db.ref('wlog/' + uid).push({ t, a, n: String(n || '').slice(0, 40), ts: admin.database.ServerValue.TIMESTAMP })
+    .catch((e) => console.error('wlog failed', e));
+}
+function logI(uid, t, a, n) {
+  if (!uid || !a) return Promise.resolve();
+  return Promise.all([
+    db.ref('ilog/' + uid).push({ t, a, n: String(n || '').slice(0, 40), ts: admin.database.ServerValue.TIMESTAMP }),
+    db.ref('income_kind/' + monthKey() + '/' + uid + '/' + t).transaction((c) => (typeof c === 'number' ? c : 0) + a),
+  ]).catch((e) => console.error('ilog failed', e));
+}
+function addRecharged(uid, a) {
+  if (!uid || !(a > 0)) return Promise.resolve();
+  return db.ref('wallets/' + uid + '/recharged').transaction((c) => (typeof c === 'number' ? c : 0) + a)
+    .catch((e) => console.error('recharged failed', e));
+}
+async function readLog(path, max) {
+  const v = (await db.ref(path).orderByKey().limitToLast(max).once('value')).val() || {};
+  return Object.keys(v).reverse().map((k) => ({
+    t: String(v[k].t || ''), a: typeof v[k].a === 'number' ? v[k].a : 0, n: String(v[k].n || ''),
+    ts: typeof v[k].ts === 'number' ? v[k].ts : 0,
+  }));
+}
+
+// game level: all game chips a user has bet (game_users/<uid>/played)
+const GAME_LEVELS = [0, 5000, 20000, 100000, 300000, 1000000, 3000000, 10000000, 30000000, 100000000];
+function gameLevelOf(played) {
+  let lv = 1;
+  for (let i = 0; i < GAME_LEVELS.length; i++) if (played >= GAME_LEVELS[i]) lv = i + 1;
+  return lv;
 }
 
 module.exports = async (req, res) => {
@@ -762,6 +880,8 @@ module.exports = async (req, res) => {
         db.ref('wallets/' + uid + '/spent').transaction(add),
         db.ref('wallets/' + hostId + '/earned').transaction(add),
         addRanking(uid, hostId, roomId, gift.price).catch((e) => console.error('ranking failed', e)),
+        logW(uid, 'gift', -gift.price, gift.label + ' to ' + (body.toName ? cleanName(body.toName) : 'host')),
+        logI(hostId, 'gift', gift.price, gift.label + ' from ' + cleanName(body.name)),
       ]);
       const coins = (await db.ref('wallets/' + uid + '/coins').once('value')).val() || 0;
       return res.status(200).json({ ok: true, coins, anim: gift.anim || '' });
@@ -792,6 +912,12 @@ module.exports = async (req, res) => {
         await addCoins(uid, amount); // give back
         throw e;
       }
+      const fromSid = (await db.ref('wallets/' + uid + '/shortId').once('value')).val() || '';
+      await Promise.all([
+        logW(uid, 'send', -amount, 'Sent to ID ' + toShortId),
+        logW(toUid, 'recharge', amount, 'Recharge from ID ' + fromSid),
+        addRecharged(toUid, amount),
+      ]);
       await db.ref('txlog').push({
         type: 'transfer',
         from: uid,
@@ -827,7 +953,8 @@ module.exports = async (req, res) => {
             best = { name: items[id].name || 'VIP', image: items[id].image || '', expires: own[id].expires };
           }
         });
-        if (best) look.vip = { name: best.name, image: best.image };
+        const v = await autoVip(u, best);
+        if (v) look.vip = { name: v.name, image: v.image || '' };
         looks[u] = look;
       }));
       return res.status(200).json({ ok: true, looks });
@@ -904,6 +1031,7 @@ module.exports = async (req, res) => {
         type: 'store_buy', from: uid, amount: price, item: item.name || id,
         ts: admin.database.ServerValue.TIMESTAMP,
       });
+      if (price > 0) await logW(uid, 'store', -price, 'Store: ' + (item.name || id));
       const store = await myStore(uid);
       const coins = (await db.ref('wallets/' + uid + '/coins').once('value')).val() || 0;
       return res.status(200).json({ ok: true, coins, ...store });
@@ -939,11 +1067,63 @@ module.exports = async (req, res) => {
         type: 'reward_daily', to: uid, amount: info.dailyAmount,
         ts: admin.database.ServerValue.TIMESTAMP,
       });
+      await logW(uid, 'daily', info.dailyAmount, 'Daily check-in');
       const coins = (await db.ref('wallets/' + uid + '/coins').once('value')).val() || 0;
       return res.status(200).json({ ok: true, amount: info.dailyAmount, coins });
     }
 
     // can I go live right now? (asked every time GO LIVE is tapped)
+    // ----- Wallet page: coins, recharge total, history -----
+    if (body.action === 'wallet_page') {
+      const [w, ch, list, v] = await Promise.all([
+        db.ref('wallets/' + uid).once('value'),
+        db.ref('game_chips/' + uid + '/chips').once('value'),
+        readLog('wlog/' + uid, 60),
+        vipLevel(uid),
+      ]);
+      const wl = w.val() || {};
+      const next = v.steps[v.level] || 0;
+      return res.status(200).json({
+        ok: true,
+        coins: typeof wl.coins === 'number' ? wl.coins : 0,
+        recharged: typeof wl.recharged === 'number' ? wl.recharged : 0,
+        spent: typeof wl.spent === 'number' ? wl.spent : 0,
+        chips: typeof ch.val() === 'number' ? ch.val() : 0,
+        vip: v.level, nextVip: next,
+        list,
+      });
+    }
+
+    // ----- Income page: this month, today, all time, where it came from -----
+    if (body.action === 'income_page') {
+      const m = monthKey();
+      const [mg, td, w, kinds, list] = await Promise.all([
+        db.ref('salary_gifts/' + m + '/' + uid).once('value'),
+        db.ref('gifts_day/' + uid + '/' + dayKey()).once('value'),
+        db.ref('wallets/' + uid + '/earned').once('value'),
+        db.ref('income_kind/' + m + '/' + uid).once('value'),
+        readLog('ilog/' + uid, 60),
+      ]);
+      const month = typeof mg.val() === 'number' ? mg.val() : 0;
+      const k = kinds.val() || {};
+      const gift = typeof k.gift === 'number' ? k.gift : 0;
+      const reward = typeof k.reward === 'number' ? k.reward : 0;
+      return res.status(200).json({
+        ok: true, monthKey: m, month,
+        today: typeof td.val() === 'number' ? td.val() : 0,
+        total: typeof w.val() === 'number' ? w.val() : 0,
+        parts: { gift, reward, other: Math.max(0, month - gift - reward) },
+        list,
+      });
+    }
+
+    // ----- my short bio (profile page), user_bio/<uid> -----
+    if (body.action === 'set_bio') {
+      const bio = String(body.bio || '').replace(/[\r\n]+/g, ' ').trim().slice(0, 80);
+      await db.ref('user_bio/' + uid).set(bio);
+      return res.status(200).json({ ok: true, bio });
+    }
+
     // ----- profile card (tap on anyone) -----
     if (body.action === 'card') {
       const t = String(body.uid || '');
@@ -954,6 +1134,12 @@ module.exports = async (req, res) => {
         db.ref('resellers/' + t).once('value'), db.ref('live_hosts/' + t + '/isLive').once('value'),
         db.ref('follow_stats/' + t).once('value'), db.ref('follows/' + uid + '/' + t).once('value'),
         db.ref('rankby/charm/' + month + '/' + t).orderByValue().limitToLast(3).once('value'),
+      ]);
+      const [gp, ms, mg, bs] = await Promise.all([
+        db.ref('game_users/' + t + '/played').once('value'),
+        db.ref('live_stats/' + monthKey() + '/' + t).once('value'),
+        db.ref('salary_gifts/' + monthKey() + '/' + t).once('value'),
+        db.ref('user_bio/' + t).once('value'),
       ]);
       const u = us.val() || {};
       const w = ws.val() || {};
@@ -984,6 +1170,16 @@ module.exports = async (req, res) => {
         live: lv.val() === true,
         top: topList,
         agency,
+        bio: typeof bs.val() === 'string' ? bs.val().slice(0, 80) : '',
+        charm: levelOf(typeof w.earned === 'number' ? w.earned : 0),
+        gameLevel: gameLevelOf(typeof gp.val() === 'number' ? gp.val() : 0),
+        liveDays: Object.keys((ms.val() || {}).days || {}).length,
+        liveMinutes: typeof (ms.val() || {}).minutes === 'number' ? ms.val().minutes : 0,
+        monthIncome: typeof mg.val() === 'number' ? mg.val() : 0,
+        isHost: hosting.isHost === true,
+        isAgency: !!hosting.agencyCode,
+        hostAgency: hosting.hostAgency || '',
+        honor: store.extra || [],
       });
     }
 
@@ -1100,6 +1296,7 @@ module.exports = async (req, res) => {
         return res.status(400).json({ error: 'Too few coins: each person needs at least ' + cfg.minEach + ' coins after the fee' });
       }
       if (!(await takeCoins(uid, total))) return res.status(402).json({ error: 'not enough coins' });
+      await logW(uid, 'rocket', -total, 'Rocket Box sent');
       const shares = rocketShares(net, count, cfg.minEach);
       const now = Date.now();
       const openAt = now + delay * 1000;
@@ -1166,6 +1363,7 @@ module.exports = async (req, res) => {
       });
       if (tx.committed && amount > 0 && !already) {
         await addCoins(uid, amount);
+        await logW(uid, 'rocket', amount, 'Rocket Box from ' + cleanName(r.fromName));
       }
       const after = tx.snapshot.val() || r;
       if ((after.taken || 0) >= after.count) await finishRocket(id);
@@ -1269,14 +1467,16 @@ module.exports = async (req, res) => {
     if (body.action === 'my_record') {
       const m = monthKey();
       const today = dayKey();
-      const [vSnap, aSnap, cSnap, runSnap, need] = await Promise.all([
+      const [vSnap, aSnap, cSnap, runSnap, need, rwSnap] = await Promise.all([
         db.ref('live_day/' + uid).once('value'),
         db.ref('live_day_audio/' + uid).once('value'),
         db.ref('gifts_day/' + uid).once('value'),
         db.ref('reward_live/' + uid).once('value'),
         dayMinutesNeeded(),
+        db.ref('reward_day/' + uid).orderByKey().startAt(m + '-01').once('value'),
       ]);
       const v = vSnap.val() || {}, au = aSnap.val() || {}, c = cSnap.val() || {};
+      const rw = rwSnap.val() || {};
       const run = runSnap.val() || {};
       const nowMin = typeof run.start === 'number' ? Math.max(0, Math.round((Date.now() - run.start) / 60000)) : 0;
       const rows = [];
@@ -1291,7 +1491,8 @@ module.exports = async (req, res) => {
         if (ok) okDays++;
         totalMinutes += minutes;
         monthCoins += coins;
-        rows.push({ day: key, minutes, coins, ok });
+        const reward = typeof rw[key] === 'number' ? rw[key] : 0;
+        rows.push({ day: key, minutes, coins, reward, gift: Math.max(0, coins - reward), ok });
       }
       return res.status(200).json({ ok: true, today, need, rows, okDays, totalMinutes, monthCoins, live: nowMin > 0 });
     }
@@ -1332,6 +1533,7 @@ module.exports = async (req, res) => {
         type: audio ? 'reward_live_audio' : 'reward_live', to: uid, amount,
         ts: admin.database.ServerValue.TIMESTAMP,
       });
+      await rewardDay(uid, amount, audio);
       const coins = (await db.ref('wallets/' + uid + '/coins').once('value')).val() || 0;
       return res.status(200).json({ ok: true, amount, coins });
     }

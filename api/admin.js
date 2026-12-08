@@ -123,6 +123,18 @@ async function changeCoins(uid, amount) {
   return tx.committed && ok;
 }
 
+// recharge history + total (the app's Wallet page and the VIP level use these)
+async function noteRecharge(uid, amount, note) {
+  if (!uid || !amount) return;
+  try {
+    const ts = admin.database.ServerValue.TIMESTAMP;
+    await db.ref('wlog/' + uid).push({ t: amount > 0 ? 'recharge' : 'removed', a: amount, n: String(note || '').slice(0, 40), ts });
+    if (amount > 0) await db.ref('wallets/' + uid + '/recharged').transaction((c) => (typeof c === 'number' ? c : 0) + amount);
+  } catch (e) {
+    console.error('recharge note failed', e);
+  }
+}
+
 // month key in Bangladesh time (UTC+6): "2026-11"
 function monthKey() {
   return new Date(Date.now() + 6 * 3600 * 1000).toISOString().slice(0, 7);
@@ -155,6 +167,7 @@ const PERM_OF = {
   store_items: 'store', store_save: 'store', store_delete: 'store', store_give: 'store',
   store_take: 'store', user_items: 'store', upload_asset: 'store',
   gift_list: 'store', gift_save: 'store', gift_delete: 'store', rocket_admin: 'store', rocket_save: 'store', max_seats: 'users',
+  vip_admin: 'store', vip_save: 'store', vip_give: 'store', badge_save: 'store', badge_delete: 'store', badge_give: 'store',
   salary_plans: 'salary', salary_save: 'salary', salary_summary: 'salary', salary_pay: 'salary',
 };
 const ROLE_ACTIONS = {
@@ -407,6 +420,9 @@ async function handle(body, who) {
     if (!(await changeCoins(uid, -amount))) return { status: 400, error: 'Not enough coins' };
     await changeCoins(toUid, amount);
     await db.ref('txlog').push({ type: 'transfer', from: uid, to: toUid, amount, ts: admin.database.ServerValue.TIMESTAMP });
+    const fromSid = (await val('wallets/' + uid + '/shortId')) || '';
+    await db.ref('wlog/' + uid).push({ t: 'send', a: -amount, n: 'Sent to ID ' + String(body.shortId || ''), ts: admin.database.ServerValue.TIMESTAMP });
+    await noteRecharge(toUid, amount, 'Recharge from ID ' + fromSid);
     return { ok: true, coins: num(await val('wallets/' + uid + '/coins')) };
   }
 
@@ -519,6 +535,7 @@ async function handle(body, who) {
       amount: Math.abs(amount),
       ts: admin.database.ServerValue.TIMESTAMP,
     });
+    await noteRecharge(uid, amount, amount > 0 ? 'Recharge' : 'Removed by ATCLIVE');
     return { ok: true, coins: num(await val('wallets/' + uid + '/coins')) };
   }
 
@@ -540,6 +557,7 @@ async function handle(body, who) {
         ts: admin.database.ServerValue.TIMESTAMP,
       });
     }
+    if (diff !== 0) await noteRecharge(uid, diff, diff > 0 ? 'Recharge' : 'Removed by ATCLIVE');
     return { ok: true, coins: target, before, diff };
   }
 
@@ -599,6 +617,65 @@ async function handle(body, who) {
     const look = { bg: clean(l.bg), f1: clean(l.f1), f2: clean(l.f2), f3: clean(l.f3) };
     await db.ref('rank_config').set(look);
     return { ok: true, look };
+  }
+
+  // ----- VIP (from total recharge) and badges -----
+  // vip_config = { steps: [...], images: { 1: url } }   vip_manual/<uid> = level
+  // badge_config/<id> = { name, image }                 user_badges/<uid>/<id> = true
+  if (a === 'vip_admin') {
+    const def = [200000, 300000, 400000, 500000, 600000, 700000, 800000, 900000, 1000000, 1100000];
+    const [cfg, man, badges, ub, all] = await Promise.all([val('vip_config'), val('vip_manual'), val('badge_config'), val('user_badges'), loadAll()]);
+    const c = cfg || {};
+    const steps = Array.isArray(c.steps) && c.steps.length ? c.steps : def;
+    const manual = Object.keys(man || {}).filter((u) => (man[u] | 0) > 0).map((u) => Object.assign({ level: man[u] | 0 }, person(all, u)));
+    const bl = Object.keys(badges || {}).map((id) => {
+      const who = Object.keys(ub || {}).filter((u) => ub[u] && ub[u][id]).map((u) => person(all, u));
+      return { id, name: badges[id].name || '', image: badges[id].image || '', who };
+    });
+    return { ok: true, steps, images: c.images || {}, manual, badges: bl };
+  }
+  if (a === 'vip_save') {
+    const list = Array.isArray(body.steps) ? body.steps : [];
+    const steps = list.slice(0, 20).map((x) => parseInt(x, 10)).filter((x) => x > 0 && x <= 100000000000);
+    for (let i = 1; i < steps.length; i++) if (steps[i] <= steps[i - 1]) return { status: 400, error: 'Each VIP must need more coins than the one before' };
+    const imgs = {};
+    const src = body.images && typeof body.images === 'object' ? body.images : {};
+    Object.keys(src).forEach((k) => { if (/^\d{1,2}$/.test(k) && typeof src[k] === 'string' && /^https:\/\//.test(src[k])) imgs[k] = src[k].slice(0, 300); });
+    await db.ref('vip_config').set({ steps, images: imgs });
+    return { ok: true, steps, images: imgs };
+  }
+  if (a === 'vip_give') {
+    const uid = await uidFromShortId(body.shortId);
+    if (!uid) return { status: 404, error: 'User not found' };
+    const level = parseInt(body.level, 10);
+    if (!(level >= 0 && level <= 20)) return { status: 400, error: 'Bad VIP level' };
+    if (level === 0) await db.ref('vip_manual/' + uid).remove();
+    else await db.ref('vip_manual/' + uid).set(level);
+    return { ok: true };
+  }
+  if (a === 'badge_save') {
+    const name = String(body.name || '').trim().slice(0, 20);
+    if (!name) return { status: 400, error: 'Badge name needed' };
+    const image = typeof body.image === 'string' && /^https:\/\//.test(body.image) ? body.image.slice(0, 300) : '';
+    let id = String(body.id || '').replace(/[^A-Za-z0-9_-]/g, '');
+    if (!id) id = db.ref('badge_config').push().key;
+    await db.ref('badge_config/' + id).set({ name, image });
+    return { ok: true, id };
+  }
+  if (a === 'badge_delete') {
+    const id = String(body.id || '').replace(/[^A-Za-z0-9_-]/g, '');
+    if (!id) return { status: 400, error: 'Bad badge' };
+    await db.ref('badge_config/' + id).remove();
+    return { ok: true };
+  }
+  if (a === 'badge_give') {
+    const uid = await uidFromShortId(body.shortId);
+    if (!uid) return { status: 404, error: 'User not found' };
+    const id = String(body.id || '').replace(/[^A-Za-z0-9_-]/g, '');
+    if (!id || !(await val('badge_config/' + id))) return { status: 404, error: 'Badge not found' };
+    if (body.on === false) await db.ref('user_badges/' + uid + '/' + id).remove();
+    else await db.ref('user_badges/' + uid + '/' + id).set(true);
+    return { ok: true };
   }
 
   // ----- Rocket Box: rules, pictures and the list of rockets -----
@@ -1251,14 +1328,14 @@ var MENU_ALL = [
   { id: 'users', label: 'User Management', items: [
     ['users', 'Users', 'users'], ['live', 'Live', 'users'], ['livecontrol', 'Live Control', 'users'], ['reports', 'Reports', 'users'], ['hosts', 'Hosts', 'users'], ['agencies', 'Agencies', 'agencies'], ['traders', 'Coin Traders', 'traders']
   ] },
-  { id: 'engage', label: 'Engagement', items: [['rewards', 'Rewards', 'rewards'], ['store', 'Store', 'store'], ['gifts', 'Gifts', 'store'], ['rockets', 'Rocket Box', 'store']] },
+  { id: 'engage', label: 'Engagement', items: [['rewards', 'Rewards', 'rewards'], ['store', 'Store', 'store'], ['gifts', 'Gifts', 'store'], ['rockets', 'Rocket Box', 'store'], ['vipbadge', 'VIP & Badges', 'store']] },
   { id: 'finance', label: 'Finance', items: [['coins', 'Edit Coins', 'master'], ['tx', 'Transactions', 'tx'], ['plans', 'Salary Plan', 'salary'], ['salary', 'Salary Summary', 'salary']] },
   { id: 'system', label: 'System', items: [['icons', 'App Icons', 'master'], ['banners', 'Banners', 'master'], ['appupdate', 'App Update', 'master'], ['themes', 'Themes', 'master'], ['games', 'Game Control', 'master'], ['team', 'Team Logins', 'master'], ['logout', 'Logout']] }
 ];
 var MENU = MENU_ALL;
 var TITLES = { dashboard: 'Dashboard', users: 'Users', live: 'Live', hosts: 'Hosts', agencies: 'Agencies',
   traders: 'Coin Traders', rewards: 'Rewards', store: 'Store', plans: 'Salary Plan', salary: 'Salary Summary', coins: 'Edit Coins', tx: 'Transactions',
-  team: 'Team Logins', icons: 'App Icons', banners: 'Banners', appupdate: 'App Update', games: 'Game Control', myagency: 'My Agency', mycoins: 'My Coins', livecontrol: 'Live Control', reports: 'Reports', gifts: 'Gifts', themes: 'Themes', rockets: 'Rocket Box' };
+  team: 'Team Logins', icons: 'App Icons', banners: 'Banners', appupdate: 'App Update', games: 'Game Control', myagency: 'My Agency', mycoins: 'My Coins', livecontrol: 'Live Control', reports: 'Reports', gifts: 'Gifts', themes: 'Themes', rockets: 'Rocket Box', vipbadge: 'VIP & Badges' };
 function buildMenu() {
   if (ME.role === 'agency') { MENU = [{ id: 'myagency', label: 'My Agency', icon: '&#127970;' }, { id: 'logout', label: 'Logout', icon: '&#10162;' }]; return 'myagency'; }
   if (ME.role === 'reseller') { MENU = [{ id: 'mycoins', label: 'My Coins', icon: '&#129689;' }, { id: 'logout', label: 'Logout', icon: '&#10162;' }]; return 'mycoins'; }
@@ -1395,7 +1472,7 @@ function go(page) {
   $('main').innerHTML = '<div class="load">Loading...</div>';
   var f = { dashboard: pDashboard, users: pUsers, live: pLive, hosts: pHosts, agencies: pAgencies,
     traders: pTraders, rewards: pRewards, store: pStore, plans: pPlans, salary: pSalary, coins: pCoins, tx: pTx,
-    team: pTeam, icons: pIcons, banners: pBanners, appupdate: pAppUpdate, games: pGames, myagency: pMyAgency, mycoins: pMyCoins, livecontrol: pLiveControl, reports: pReports, gifts: pGifts, themes: pThemes, rockets: pRockets }[page];
+    team: pTeam, icons: pIcons, banners: pBanners, appupdate: pAppUpdate, games: pGames, myagency: pMyAgency, mycoins: pMyCoins, livecontrol: pLiveControl, reports: pReports, gifts: pGifts, themes: pThemes, rockets: pRockets, vipbadge: pVipBadge }[page];
   if (!f) { $('main').innerHTML = '<div class="card empty">Page not found</div>'; return; }
   f().catch(function (e) { $('main').innerHTML = '<div class="card empty">' + esc(e.message) + '</div>'; });
 }
@@ -2531,6 +2608,116 @@ function rocketFile(inp) {
   r.onload = function () {
     api('upload_asset', { name: f.name.toLowerCase(), data: String(r.result) }).then(function (d) { RCFG[k] = d.url; rocketSave(); })
       .catch(function (e) { toast(e.message); });
+  };
+  r.readAsDataURL(f);
+}
+
+// ---------- VIP & Badges ----------
+var VB = { steps: [], images: {}, manual: [], badges: [] }, VB_PIC = '', VB_BEDIT = null;
+function pVipBadge() {
+  return api('vip_admin').then(function (d) { VB = d; drawVipBadge(); });
+}
+function drawVipBadge() {
+  var h = '<div class="card"><h2>VIP by recharge</h2><div class="sub">A user gets the VIP when all coins recharged to the ID (from coin traders and Add Coins) reach the number. ' +
+    'A VIP bought in the Store or given here wins if it is higher.</div><div class="form">';
+  VB.steps.forEach(function (v, i) {
+    var img = VB.images[String(i + 1)] || '';
+    h += '<label>VIP ' + (i + 1) + ' <small style="color:#888">total recharge coins</small></label>' +
+      '<div style="display:flex;gap:8px;align-items:center"><input id="vb_s' + i + '" inputmode="numeric" value="' + esc(String(v)) + '" style="flex:1">' +
+      '<div onclick="vbPick(' + (i + 1) + ')" title="VIP picture" style="width:44px;height:44px;border-radius:10px;background:#f1ecfb;border:1px dashed #b9a6ea;display:flex;align-items:center;justify-content:center;overflow:hidden;cursor:pointer">' +
+      (img ? (isSvga(img) ? '<b style="font-size:10px;color:#7b2ff7">SVGA</b>' : '<img src="' + esc(img) + '" style="width:100%;height:100%;object-fit:contain">') : '<span style="color:#b9a6ea">+</span>') + '</div>' +
+      (img ? '<a href="#" onclick="delete VB.images[&quot;' + (i + 1) + '&quot;];vbSave();return false" style="color:#c0392b;font-size:12px">x</a>' : '') + '</div>';
+  });
+  h += '</div><div style="display:flex;gap:8px;margin-top:12px"><button class="btn" style="flex:1" onclick="vbAdd()">+ Add VIP level</button>' +
+    (VB.steps.length > 1 ? '<button class="btn" style="flex:1;background:#888" onclick="vbRemove()">- Remove last</button>' : '') + '</div>' +
+    '<button class="btn" style="width:100%;margin-top:8px" onclick="vbSave()">Save VIP levels</button></div>';
+  h += '<div class="card"><h2>Give VIP to an ID</h2><div class="form"><label>User ID</label><input id="vb_gid" inputmode="numeric" placeholder="10001">' +
+    '<label>VIP level <small style="color:#888">0 = take back</small></label><input id="vb_glv" inputmode="numeric" value="1"></div>' +
+    '<button class="btn" style="width:100%;margin-top:12px" onclick="vbGive()">Save</button>';
+  if (VB.manual.length) {
+    h += '<div class="wrap" style="margin-top:12px"><table class="tbl"><tr><th>ID</th><th>Name</th><th>VIP</th><th></th></tr>';
+    VB.manual.forEach(function (m) {
+      h += '<tr><td>' + esc(m.shortId || '') + '</td><td>' + esc(m.name || '') + '</td><td>VIP ' + m.level + '</td>' +
+        '<td><a href="#" onclick="vbGiveTo(&quot;' + esc(m.shortId || '') + '&quot;,0);return false" style="color:#c0392b">take back</a></td></tr>';
+    });
+    h += '</table></div>';
+  }
+  h += '</div>';
+  h += '<div class="card"><h2>Badges</h2><div class="sub">Make a badge (name + picture), then give it to any ID. It shows next to the name and on the profile Honor tab.</div>' +
+    '<div class="form"><label>Badge name</label><input id="vb_bname" maxlength="20" placeholder="Top Fan" value="' + esc(VB_BEDIT ? VB_BEDIT.name : '') + '"></div>' +
+    '<div style="display:flex;gap:8px;align-items:center;margin-top:8px"><div onclick="vbPick(&quot;badge&quot;)" style="width:56px;height:56px;border-radius:12px;background:#f1ecfb;border:1px dashed #b9a6ea;display:flex;align-items:center;justify-content:center;overflow:hidden;cursor:pointer">' +
+    (VB_BEDIT && VB_BEDIT.image ? (isSvga(VB_BEDIT.image) ? '<b style="font-size:10px;color:#7b2ff7">SVGA</b>' : '<img src="' + esc(VB_BEDIT.image) + '" style="width:100%;height:100%;object-fit:contain">') : '<span style="color:#b9a6ea">+</span>') +
+    '</div><small style="color:#888">Badge picture (PNG, WEBP or SVGA)</small></div>' +
+    '<button class="btn" style="width:100%;margin-top:12px" onclick="vbBadgeSave()">' + (VB_BEDIT && VB_BEDIT.id ? 'Save badge' : '+ Make badge') + '</button>' +
+    (VB_BEDIT && VB_BEDIT.id ? '<button class="btn" style="width:100%;margin-top:8px;background:#888" onclick="VB_BEDIT=null;drawVipBadge()">Cancel</button>' : '');
+  if (!VB.badges.length) h += '<div class="empty">No badges yet</div>';
+  else {
+    h += '<div class="wrap" style="margin-top:12px"><table class="tbl"><tr><th>Badge</th><th>Given to</th><th></th></tr>';
+    VB.badges.forEach(function (b) {
+      var pic = b.image ? (isSvga(b.image) ? '<b style="color:#7b2ff7">SVGA</b>' : '<img src="' + esc(b.image) + '" style="width:36px;height:36px;object-fit:contain;vertical-align:middle">') : '';
+      var who = b.who.map(function (w) {
+        return esc(w.name || '') + ' <small>ID ' + esc(w.shortId || '') + '</small> <a href="#" onclick="vbBadgeGive(&quot;' + b.id + '&quot;,&quot;' + esc(w.shortId || '') + '&quot;,false);return false" style="color:#c0392b">x</a>';
+      }).join('<br>') || '-';
+      h += '<tr><td>' + pic + ' <b>' + esc(b.name) + '</b></td><td>' + who + '<div style="display:flex;gap:6px;margin-top:6px"><input id="vb_to_' + b.id + '" inputmode="numeric" placeholder="User ID" style="flex:1;min-width:70px">' +
+        '<button class="btn" onclick="vbBadgeGive(&quot;' + b.id + '&quot;,$(&quot;vb_to_' + b.id + '&quot;).value,true)">Give</button></div></td>' +
+        '<td><a href="#" onclick="vbBadgeEdit(&quot;' + b.id + '&quot;);return false">edit</a><br><a href="#" onclick="vbBadgeDel(&quot;' + b.id + '&quot;);return false" style="color:#c0392b">delete</a></td></tr>';
+    });
+    h += '</table></div>';
+  }
+  h += '<input type="file" id="vb_file" accept="*/*" style="display:none" onchange="vbFile(this)"></div>';
+  $('main').innerHTML = h;
+}
+function vbRead() {
+  VB.steps = VB.steps.map(function (v, i) { var el = $('vb_s' + i); return el ? el.value : v; });
+  var bn = $('vb_bname');
+  if (bn) { VB_BEDIT = VB_BEDIT || { id: '', name: '', image: '' }; VB_BEDIT.name = bn.value; }
+}
+function vbAdd() { vbRead(); var last = parseInt(VB.steps[VB.steps.length - 1], 10) || 0; VB.steps.push(last + 100000); drawVipBadge(); }
+function vbRemove() { vbRead(); if (VB.steps.length > 1) VB.steps.pop(); drawVipBadge(); }
+function vbSave() {
+  vbRead();
+  api('vip_save', { steps: VB.steps, images: VB.images }).then(function (d) { VB.steps = d.steps; VB.images = d.images; toast('VIP levels saved'); drawVipBadge(); })
+    .catch(function (e) { toast(e.message); });
+}
+function vbGiveTo(id, lv) {
+  api('vip_give', { shortId: String(id).trim(), level: lv }).then(function () { toast('Saved'); return pVipBadge(); })
+    .catch(function (e) { toast(e.message); });
+}
+function vbGive() { vbGiveTo($('vb_gid').value, $('vb_glv').value); }
+function vbBadgeSave() {
+  vbRead();
+  var b = VB_BEDIT || {};
+  if (!String(b.name || '').trim()) { toast('Write the badge name'); return; }
+  api('badge_save', { id: b.id || '', name: b.name, image: b.image || '' }).then(function () { VB_BEDIT = null; toast('Badge saved'); return pVipBadge(); })
+    .catch(function (e) { toast(e.message); });
+}
+function vbBadgeEdit(id) {
+  var b = VB.badges.filter(function (x) { return x.id === id; })[0];
+  if (b) { VB_BEDIT = { id: b.id, name: b.name, image: b.image }; drawVipBadge(); }
+}
+function vbBadgeDel(id) {
+  if (!confirm('Delete this badge from everyone?')) return;
+  api('badge_delete', { id: id }).then(function () { toast('Deleted'); return pVipBadge(); }).catch(function (e) { toast(e.message); });
+}
+function vbBadgeGive(id, sid, on) {
+  sid = String(sid || '').trim();
+  if (!sid) { toast('Write the user ID'); return; }
+  api('badge_give', { id: id, shortId: sid, on: on }).then(function () { toast(on ? 'Badge given' : 'Badge taken back'); return pVipBadge(); })
+    .catch(function (e) { toast(e.message); });
+}
+function vbPick(k) { vbRead(); VB_PIC = String(k); var f = $('vb_file'); f.value = ''; f.click(); }
+function vbFile(inp) {
+  var f = inp.files && inp.files[0];
+  if (!f || !VB_PIC) return;
+  if (!/[.](png|webp|svga)$/i.test(f.name)) { toast('Only PNG, WEBP or SVGA'); return; }
+  if (f.size > 3000000) { toast('File is too big (max 3 MB)'); return; }
+  var k = VB_PIC, r = new FileReader();
+  toast('Uploading...');
+  r.onload = function () {
+    api('upload_asset', { name: f.name.toLowerCase(), data: String(r.result) }).then(function (d) {
+      if (k === 'badge') { VB_BEDIT = VB_BEDIT || { id: '', name: '', image: '' }; VB_BEDIT.image = d.url; drawVipBadge(); }
+      else { VB.images[k] = d.url; vbSave(); }
+    }).catch(function (e) { toast(e.message); });
   };
   r.readAsDataURL(f);
 }

@@ -381,6 +381,8 @@ async function appAction(db, admin, uid, body) {
       db.ref(base + '/bets/' + uid + '/' + idx).transaction((c) => num(c, 0) + amount),
       db.ref(base + '/totals/' + idx).transaction((c) => num(c, 0) + amount),
       db.ref('game_users/' + uid + '/pending/' + game).set(cur.rid),
+      // all chips ever bet (makes the Game Level on the profile)
+      db.ref('game_users/' + uid + '/played').transaction((c) => num(c, 0) + amount),
     ]);
     return { status: 200, json: { ok: true, chips: tx.snapshot.val() } };
   }
