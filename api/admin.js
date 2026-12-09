@@ -123,6 +123,8 @@ async function changeCoins(uid, amount) {
   return tx.committed && ok;
 }
 
+const STAFF_TITLES = ['CEO', 'Manager', 'Country Manager', 'Country Admin', 'Super Admin', 'Admin', 'Reseller', 'CSR', 'Agency', 'Official'];
+
 // recharge history + total (the app's Wallet page and the VIP level use these)
 async function noteRecharge(uid, amount, note) {
   if (!uid || !amount) return;
@@ -153,7 +155,7 @@ function cleanPlans(list) {
 // staff/<emailKey> = { role: 'agency'|'reseller'|'subadmin', uid, name, email, phone,
 //                      username, agencyCode, perms: {..}, salt, hash, ts }
 
-const PERMS = ['users', 'agencies', 'traders', 'tx', 'rewards', 'store', 'salary'];
+const PERMS = ['users', 'agencies', 'traders', 'tx', 'rewards', 'store', 'salary', 'titles'];
 const PERM_OF = {
   users: 'users', live: 'users', hosts: 'users', balance: 'users', set_ban: 'users',
   set_device_ban: 'users', devices: 'users', set_host: 'users',
@@ -167,6 +169,7 @@ const PERM_OF = {
   store_items: 'store', store_save: 'store', store_delete: 'store', store_give: 'store',
   store_take: 'store', user_items: 'store', upload_asset: 'store',
   gift_list: 'store', gift_save: 'store', gift_delete: 'store', rocket_admin: 'store', rocket_save: 'store', max_seats: 'users',
+  title_list: 'titles', title_save: 'titles', title_remove: 'titles',
   vip_admin: 'store', vip_save: 'store', vip_give: 'store', badge_save: 'store', badge_delete: 'store', badge_give: 'store',
   salary_plans: 'salary', salary_save: 'salary', salary_summary: 'salary', salary_pay: 'salary',
 };
@@ -212,7 +215,7 @@ const ICON_KEYS = ["logo", "nav_home", "nav_live", "nav_golive", "nav_message", 
 // only the owner (master dashboard) may create, remove or change coins and money settings
 const MASTER_ONLY = ['add_coins', 'set_coins', 'remove_agency', 'salary_save', 'salary_pay', 'day_minutes_save',
   'save_reward', 'set_reward_block', 'app_icons', 'set_app_icon', 'reset_app_icon', 'app_banners', 'save_banners', 'app_update', 'save_update', 'game_config', 'game_save', 'game_next', 'game_give',
-  'theme_list', 'theme_save', 'theme_delete', 'theme_use', 'rank_look', 'rank_look_save'];
+  'theme_list', 'theme_save', 'theme_delete', 'theme_use', 'rank_look', 'rank_look_save', 'star_admin', 'star_save'];
 
 function allowed(who, action) {
   if (who.role === 'master') return true;
@@ -617,6 +620,58 @@ async function handle(body, who) {
     const look = { bg: clean(l.bg), f1: clean(l.f1), f2: clean(l.f2), f3: clean(l.f3) };
     await db.ref('rank_config').set(look);
     return { ok: true, look };
+  }
+
+  // ----- staff titles: master gives any title; a login with the "titles" permission (the CEO) gives the rest -----
+  // staff_titles/<uid> = { title, country, by, ts }
+  if (a === 'title_list') {
+    const [t, all] = await Promise.all([val('staff_titles'), loadAll()]);
+    const list = Object.keys(t || {}).map((u) => Object.assign({ title: t[u].title || '', country: t[u].country || '' }, person(all, u)));
+    return { ok: true, list, titles: STAFF_TITLES, master: who.role === 'master' };
+  }
+  if (a === 'title_save' || a === 'title_remove') {
+    const uid = await uidFromShortId(body.shortId);
+    if (!uid) return { status: 404, error: 'User not found' };
+    const cur = await val('staff_titles/' + uid);
+    const top = (x) => x === 'CEO' || x === 'Manager';
+    if (who.role !== 'master' && cur && top(cur.title)) return { status: 403, error: 'Only the owner can change this ID' };
+    if (a === 'title_remove') {
+      await db.ref('staff_titles/' + uid).remove();
+      return { ok: true };
+    }
+    const title = String(body.title || '');
+    if (STAFF_TITLES.indexOf(title) < 0) return { status: 400, error: 'Pick a title' };
+    if (who.role !== 'master' && top(title)) return { status: 403, error: 'Only the owner can give CEO or Manager' };
+    await db.ref('staff_titles/' + uid).set({
+      title, country: cleanText(body.country, 30), by: who.role === 'master' ? 'owner' : String(who.uid || ''),
+      ts: admin.database.ServerValue.TIMESTAMP,
+    });
+    return { ok: true };
+  }
+
+  // ----- Star bonus + broadcast limits (master only) -----
+  if (a === 'star_admin') {
+    const def = [[100000, 5000], [200000, 10000], [300000, 20000], [400000, 30000], [500000, 40000], [600000, 50000], [700000, 60000]];
+    const [c, b, all] = await Promise.all([val('star_config'), val('broadcast_config'), loadAll()]);
+    const cfg = c || {};
+    const steps = Array.isArray(cfg.steps) && cfg.steps.length ? cfg.steps : def.map((x) => ({ need: x[0], bonus: x[1] }));
+    const off = Object.keys(cfg.off || {}).map((u) => person(all, u));
+    const bc = b || {};
+    return { ok: true, on: cfg.on === true, steps, off, giftMin: num(bc.min) || 1000, gameMin: num(bc.gameMin) || 5000 };
+  }
+  if (a === 'star_save') {
+    const list = Array.isArray(body.steps) ? body.steps.slice(0, 30) : [];
+    const steps = list.map((x) => ({ need: parseInt(x && x.need, 10) || 0, bonus: parseInt(x && x.bonus, 10) || 0 }))
+      .filter((x) => x.need > 0 && x.need <= 100000000000 && x.bonus >= 0 && x.bonus <= 100000000);
+    for (let i = 1; i < steps.length; i++) if (steps[i].need <= steps[i - 1].need) return { status: 400, error: 'Each star must need more coins than the one before' };
+    const off = {};
+    const ids = Array.isArray(body.offIds) ? body.offIds.slice(0, 500) : [];
+    for (const sid of ids) { const u = await uidFromShortId(sid); if (u) off[u] = true; }
+    await db.ref('star_config').set({ on: body.on === true, steps, off });
+    const gm = parseInt(body.giftMin, 10);
+    const gg = parseInt(body.gameMin, 10);
+    await db.ref('broadcast_config').set({ min: gm > 0 ? gm : 1000, gameMin: gg > 0 ? gg : 5000 });
+    return { ok: true };
   }
 
   // ----- VIP (from total recharge) and badges -----
@@ -1326,16 +1381,16 @@ var OPEN_GROUP = 'users';
 var MENU_ALL = [
   { id: 'dashboard', label: 'Dashboard', icon: '&#9638;' },
   { id: 'users', label: 'User Management', items: [
-    ['users', 'Users', 'users'], ['live', 'Live', 'users'], ['livecontrol', 'Live Control', 'users'], ['reports', 'Reports', 'users'], ['hosts', 'Hosts', 'users'], ['agencies', 'Agencies', 'agencies'], ['traders', 'Coin Traders', 'traders']
+    ['titles', 'Staff & Titles', 'titles'], ['users', 'Users', 'users'], ['live', 'Live', 'users'], ['livecontrol', 'Live Control', 'users'], ['reports', 'Reports', 'users'], ['hosts', 'Hosts', 'users'], ['agencies', 'Agencies', 'agencies'], ['traders', 'Coin Traders', 'traders']
   ] },
-  { id: 'engage', label: 'Engagement', items: [['rewards', 'Rewards', 'rewards'], ['store', 'Store', 'store'], ['gifts', 'Gifts', 'store'], ['rockets', 'Rocket Box', 'store'], ['vipbadge', 'VIP & Badges', 'store']] },
+  { id: 'engage', label: 'Engagement', items: [['rewards', 'Rewards', 'rewards'], ['store', 'Store', 'store'], ['gifts', 'Gifts', 'store'], ['rockets', 'Rocket Box', 'store'], ['vipbadge', 'VIP & Badges', 'store'], ['starbonus', 'Star Bonus', 'master']] },
   { id: 'finance', label: 'Finance', items: [['coins', 'Edit Coins', 'master'], ['tx', 'Transactions', 'tx'], ['plans', 'Salary Plan', 'salary'], ['salary', 'Salary Summary', 'salary']] },
   { id: 'system', label: 'System', items: [['icons', 'App Icons', 'master'], ['banners', 'Banners', 'master'], ['appupdate', 'App Update', 'master'], ['themes', 'Themes', 'master'], ['games', 'Game Control', 'master'], ['team', 'Team Logins', 'master'], ['logout', 'Logout']] }
 ];
 var MENU = MENU_ALL;
 var TITLES = { dashboard: 'Dashboard', users: 'Users', live: 'Live', hosts: 'Hosts', agencies: 'Agencies',
   traders: 'Coin Traders', rewards: 'Rewards', store: 'Store', plans: 'Salary Plan', salary: 'Salary Summary', coins: 'Edit Coins', tx: 'Transactions',
-  team: 'Team Logins', icons: 'App Icons', banners: 'Banners', appupdate: 'App Update', games: 'Game Control', myagency: 'My Agency', mycoins: 'My Coins', livecontrol: 'Live Control', reports: 'Reports', gifts: 'Gifts', themes: 'Themes', rockets: 'Rocket Box', vipbadge: 'VIP & Badges' };
+  team: 'Team Logins', icons: 'App Icons', banners: 'Banners', appupdate: 'App Update', games: 'Game Control', myagency: 'My Agency', mycoins: 'My Coins', livecontrol: 'Live Control', reports: 'Reports', gifts: 'Gifts', themes: 'Themes', rockets: 'Rocket Box', vipbadge: 'VIP & Badges', titles: 'Staff & Titles', starbonus: 'Star Bonus' };
 function buildMenu() {
   if (ME.role === 'agency') { MENU = [{ id: 'myagency', label: 'My Agency', icon: '&#127970;' }, { id: 'logout', label: 'Logout', icon: '&#10162;' }]; return 'myagency'; }
   if (ME.role === 'reseller') { MENU = [{ id: 'mycoins', label: 'My Coins', icon: '&#129689;' }, { id: 'logout', label: 'Logout', icon: '&#10162;' }]; return 'mycoins'; }
@@ -1472,7 +1527,7 @@ function go(page) {
   $('main').innerHTML = '<div class="load">Loading...</div>';
   var f = { dashboard: pDashboard, users: pUsers, live: pLive, hosts: pHosts, agencies: pAgencies,
     traders: pTraders, rewards: pRewards, store: pStore, plans: pPlans, salary: pSalary, coins: pCoins, tx: pTx,
-    team: pTeam, icons: pIcons, banners: pBanners, appupdate: pAppUpdate, games: pGames, myagency: pMyAgency, mycoins: pMyCoins, livecontrol: pLiveControl, reports: pReports, gifts: pGifts, themes: pThemes, rockets: pRockets, vipbadge: pVipBadge }[page];
+    team: pTeam, icons: pIcons, banners: pBanners, appupdate: pAppUpdate, games: pGames, myagency: pMyAgency, mycoins: pMyCoins, livecontrol: pLiveControl, reports: pReports, gifts: pGifts, themes: pThemes, rockets: pRockets, vipbadge: pVipBadge, titles: pTitles, starbonus: pStar }[page];
   if (!f) { $('main').innerHTML = '<div class="card empty">Page not found</div>'; return; }
   f().catch(function (e) { $('main').innerHTML = '<div class="card empty">' + esc(e.message) + '</div>'; });
 }
@@ -2612,6 +2667,98 @@ function rocketFile(inp) {
   r.readAsDataURL(f);
 }
 
+// ---------- Staff & Titles ----------
+var TT = { list: [], titles: [], master: false }, TT_PICK = 'Admin';
+var TT_COLOR = { 'CEO': '#E8A21C', 'Manager': '#5B6BE8', 'Country Manager': '#3F8FD8', 'Country Admin': '#2C9E8A', 'Super Admin': '#E0336B',
+  'Admin': '#7A4CE0', 'Reseller': '#F07A3C', 'CSR': '#20A57A', 'Agency': '#C98A00', 'Official': '#3A7BEA' };
+function pTitles() { return api('title_list').then(function (d) { TT = d; drawTitles(); }); }
+function ttChip(t) { return '<span style="display:inline-block;padding:3px 10px;border-radius:12px;background:' + (TT_COLOR[t] || '#888') + ';color:#fff;font-size:12px;font-weight:700">' + esc(t) + '</span>'; }
+function drawTitles() {
+  var can = TT.titles.filter(function (t) { return TT.master || (t !== 'CEO' && t !== 'Manager'); });
+  if (can.indexOf(TT_PICK) < 0) TT_PICK = can[0];
+  var opts = can.map(function (t) { return '<option' + (t === TT_PICK ? ' selected' : '') + '>' + esc(t) + '</option>'; }).join('');
+  var needLogin = TT_PICK !== 'Official';
+  var h = '<div class="card"><h2>Give a title</h2><div class="sub">The title shows as a badge on the profile, in lives and in chat. ' +
+    'Live rooms of these IDs show in Explore &rarr; Official. Fill Gmail and password to also make a dashboard login.</div><div class="form">' +
+    '<label>Title</label><select id="tt_title" onchange="TT_PICK=this.value;drawTitles()" style="width:100%;padding:10px;border:1px solid #ddd;border-radius:8px;font-size:15px">' + opts + '</select>' +
+    '<label>User ID</label><input id="tt_id" inputmode="numeric" placeholder="10001" oninput="lookupInto(this.value,&quot;tt_who&quot;)"><div id="tt_who" class="sub"></div>' +
+    (TT_PICK === 'Agency' ? '<label>Agency name</label><input id="tt_agname" maxlength="30">' : '') +
+    (TT_PICK.indexOf('Country') === 0 ? '<label>Country</label><input id="tt_country" maxlength="30" placeholder="Bangladesh">' : '') +
+    (needLogin ? '<label>Name</label><input id="tt_name" maxlength="40"><label>Gmail (login)</label><input id="tt_email" placeholder="name@gmail.com">' +
+      '<label>Password</label><input id="tt_pass" type="password"><label>Phone</label><input id="tt_phone" maxlength="20">' : '') +
+    (needLogin && TT_PICK !== 'Agency' && TT_PICK !== 'Reseller' && TT.master ? '<label>What this dashboard can do</label>' + permBoxes('tt_p_', {}) : '') +
+    '</div><button class="btn" style="width:100%;margin-top:12px" onclick="ttSave()">Save</button></div>';
+  h += '<div class="card"><h2>Titles</h2>';
+  if (!TT.list.length) h += '<div class="empty">No titles yet</div>';
+  else {
+    h += '<div class="wrap"><table class="tbl"><tr><th>ID</th><th>Name</th><th>Title</th><th></th></tr>';
+    TT.list.forEach(function (x) {
+      var lock = !TT.master && (x.title === 'CEO' || x.title === 'Manager');
+      h += '<tr><td>' + esc(x.shortId || '') + '</td><td>' + esc(x.name || '') + '</td><td>' + ttChip(x.title) + (x.country ? ' <small>' + esc(x.country) + '</small>' : '') + '</td><td>' +
+        (lock ? '' : '<a href="#" style="color:#c0392b" onclick="ttRemove(&quot;' + esc(x.shortId || '') + '&quot;);return false">remove</a>') + '</td></tr>';
+    });
+    h += '</table></div>';
+  }
+  h += '</div>';
+  $('main').innerHTML = h;
+}
+function lookupInto(v, box) {
+  v = String(v || '').trim();
+  if (!/^[0-9]{3,12}$/.test(v)) { $(box).textContent = ''; return; }
+  api('lookup', { shortId: v }).then(function (d) { $(box).innerHTML = d.found ? '<b style="color:#1FA463">&#10003; ' + esc(d.name || '') + '</b>' : 'Not found'; })
+    .catch(function () { $(box).textContent = 'Not found'; });
+}
+function ttSave() {
+  var t = TT_PICK, sid = $('tt_id').value.trim(), v = function (id) { return $(id) ? $(id).value.trim() : ''; };
+  if (!sid) { toast('Write the user ID'); return; }
+  var email = v('tt_email'), pass = $('tt_pass') ? $('tt_pass').value : '';
+  var login = Promise.resolve();
+  if (email || pass) {
+    var b = { shortId: sid, name: v('tt_name'), email: email, password: pass, phone: v('tt_phone') };
+    if (t === 'Agency') { b.agencyName = v('tt_agname'); login = api('create_agency_full', b); }
+    else if (t === 'Reseller') login = api('create_reseller_full', b);
+    else if (TT.master) { b.perms = readPerms('tt_p_'); login = api('create_subadmin', b); }
+  } else if (t === 'Agency') { toast('Agency needs a Gmail and password'); return; }
+  login.then(function () { return api('title_save', { shortId: sid, title: t, country: v('tt_country') }); })
+    .then(function () { toast('Saved'); return pTitles(); }).catch(function (e) { toast(e.message); });
+}
+function ttRemove(sid) {
+  if (!confirm('Remove the title from ID ' + sid + '?')) return;
+  api('title_remove', { shortId: sid }).then(function () { toast('Removed'); return pTitles(); }).catch(function (e) { toast(e.message); });
+}
+
+// ---------- Star Bonus ----------
+var SB = { on: false, steps: [], off: [], giftMin: 1000, gameMin: 5000 };
+function pStar() { return api('star_admin').then(function (d) { SB = d; drawStar(); }); }
+function drawStar() {
+  var h = '<div class="card"><h2>Star Bonus</h2><div class="sub">Gift coins a host gets in one day (resets at 12 midnight). When a star is reached the bonus goes to the host Income by itself. This is apart from Rewards.</div>' +
+    '<label style="display:flex;align-items:center;gap:10px;margin:12px 0"><input type="checkbox" id="sb_on" style="width:20px;height:20px"' + (SB.on ? ' checked' : '') + '> <b>Star Bonus ON</b></label>' +
+    '<div class="wrap"><table class="tbl"><tr><th>Star</th><th>Gift coins in a day</th><th>Bonus coins</th><th></th></tr>';
+  SB.steps.forEach(function (x, i) {
+    h += '<tr><td><b>' + (i + 1) + '</b></td><td><input id="sb_n' + i + '" inputmode="numeric" value="' + esc(String(x.need)) + '" style="width:120px"></td>' +
+      '<td><input id="sb_b' + i + '" inputmode="numeric" value="' + esc(String(x.bonus)) + '" style="width:100px"></td>' +
+      '<td><a href="#" style="color:#c0392b" onclick="sbRead();SB.steps.splice(' + i + ',1);drawStar();return false">remove</a></td></tr>';
+  });
+  h += '</table></div><button class="btn" style="width:100%;margin-top:8px;background:#888" onclick="sbAdd()">+ Add star</button>' +
+    '<div class="form" style="margin-top:12px"><label>No Star Bonus for these IDs <small style="color:#888">(comma between IDs)</small></label>' +
+    '<input id="sb_off" value="' + esc(SB.off.map(function (p) { return p.shortId || ''; }).join(', ')) + '"></div></div>';
+  h += '<div class="card"><h2>Explore broadcast</h2><div class="form"><label>Show gifts from (coins)</label><input id="sb_gm" inputmode="numeric" value="' + SB.giftMin + '">' +
+    '<label>Show game wins from (chips)</label><input id="sb_gg" inputmode="numeric" value="' + SB.gameMin + '"></div></div>' +
+    '<button class="btn" style="width:100%" onclick="sbSave()">Save</button>';
+  $('main').innerHTML = h;
+}
+function sbRead() {
+  SB.steps = SB.steps.map(function (x, i) { return { need: $('sb_n' + i) ? $('sb_n' + i).value : x.need, bonus: $('sb_b' + i) ? $('sb_b' + i).value : x.bonus }; });
+  SB.on = $('sb_on').checked;
+}
+function sbAdd() { sbRead(); var last = SB.steps.length ? parseInt(SB.steps[SB.steps.length - 1].need, 10) || 0 : 0; SB.steps.push({ need: last + 100000, bonus: 0 }); drawStar(); }
+function sbSave() {
+  sbRead();
+  var ids = $('sb_off').value.split(/[ ,]+/).filter(function (x) { return x; });
+  api('star_save', { on: SB.on, steps: SB.steps, offIds: ids, giftMin: $('sb_gm').value, gameMin: $('sb_gg').value })
+    .then(function () { toast('Saved'); return pStar(); }).catch(function (e) { toast(e.message); });
+}
+
 // ---------- VIP & Badges ----------
 var VB = { steps: [], images: {}, manual: [], badges: [] }, VB_PIC = '', VB_BEDIT = null;
 function pVipBadge() {
@@ -3072,7 +3219,7 @@ document.addEventListener('input', function (e) {
 // ---------- team logins (owner) ----------
 var TEAM = [];
 var PERM_LIST = [['users', 'Users and ban'], ['agencies', 'Agencies'], ['traders', 'Coin traders'],
-  ['tx', 'Transactions'], ['rewards', 'Rewards'], ['store', 'Store'], ['salary', 'Salary']];
+  ['tx', 'Transactions'], ['rewards', 'Rewards'], ['store', 'Store'], ['salary', 'Salary'], ['titles', 'Give titles (CEO)']];
 function permBoxes(prefix, perms) {
   return '<div style="display:grid;grid-template-columns:1fr 1fr;gap:4px 10px;margin-top:6px">' + PERM_LIST.map(function (p) {
     return '<label style="display:flex;align-items:center;gap:8px;font-size:13px;margin:0;color:#2b2b3a"><input type="checkbox" id="' + prefix + p[0] + '" style="width:16px;height:16px"' + (perms && perms[p[0]] ? ' checked' : '') + '>' + p[1] + '</label>';

@@ -277,6 +277,20 @@ async function settle(db, admin, uid, game, rid, cfg) {
       const c = cur || {};
       return { day, amount: (c.day === day ? num(c.amount, 0) : 0) + win };
     });
+    // big wins show on the Explore page broadcast
+    try {
+      const min = num((await db.ref('broadcast_config/gameMin').once('value')).val(), 5000);
+      if (win >= min) {
+        const sid = (await db.ref('wallets/' + uid + '/shortId').once('value')).val();
+        await db.ref('broadcast').push({
+          kind: 'game', uid, name: await userName(db, uid), shortId: sid ? String(sid) : '',
+          text: 'Won in ' + (game === 'greedy' ? 'Greedy' : 'Teen Patti'), sub: 'x' + mult + ' win',
+          amount: win, room: '', ts: admin.database.ServerValue.TIMESTAMP,
+        });
+      }
+    } catch (e) {
+      console.error('game broadcast failed', e);
+    }
   }
   return win;
 }

@@ -388,7 +388,8 @@ async function myStore(uid) {
   const roles = Object.keys(ROLE_ITEMS).filter((id) => owned[id]).map((id) => ROLE_ITEMS[id]);
   vip = await autoVip(uid, vip);
   const extra = await myBadges(uid);
-  return { items: list, frame: pick('frame'), entry: pick('entry'), vip, roles, extra };
+  const title = await staffTitle(uid);
+  return { items: list, frame: pick('frame'), entry: pick('entry'), vip, roles, extra, title };
 }
 
 // ---------- VIP from total recharge ----------
@@ -466,8 +467,9 @@ function makeBadges(store, hosting, reseller) {
   if (hosting.agencyCode) set.add('Agency');
   if (reseller) set.add('Reseller');
   if (hosting.isHost) set.add('Host');
-  const out = store.vip ? [store.vip.name || 'VIP'] : [];
-  BADGE_ORDER.forEach((b) => { if (set.has(b)) out.push(b); });
+  const out = store.title ? [store.title] : [];
+  if (store.vip) out.push(store.vip.name || 'VIP');
+  BADGE_ORDER.forEach((b) => { if (set.has(b) && out.indexOf(b) < 0) out.push(b); });
   (store.extra || []).forEach((b) => { if (out.indexOf(b.name) < 0) out.push(b.name); });
   return out;
 }
@@ -690,6 +692,83 @@ function gameLevelOf(played) {
   return lv;
 }
 
+// ---------- staff titles (given on the master dashboard) ----------
+// staff_titles/<uid> = { title, country }
+const STAFF_TITLES = ['CEO', 'Manager', 'Country Manager', 'Country Admin', 'Super Admin', 'Admin', 'Reseller', 'CSR', 'Agency', 'Official'];
+async function staffTitle(uid) {
+  try {
+    const t = (await db.ref('staff_titles/' + uid).once('value')).val();
+    return t && STAFF_TITLES.indexOf(t.title) >= 0 ? String(t.title) : '';
+  } catch (e) {
+    return '';
+  }
+}
+
+// ---------- broadcast (Explore page: big gifts, rockets, game wins, stars) ----------
+// broadcast/<push> = { kind, uid, name, shortId, text, sub, amount, room, ts }
+async function pushBroadcast(item) {
+  try {
+    const sid = item.uid ? (await db.ref('wallets/' + item.uid + '/shortId').once('value')).val() : '';
+    await db.ref('broadcast').push(Object.assign({ shortId: sid ? String(sid) : '' }, item, { ts: admin.database.ServerValue.TIMESTAMP }));
+  } catch (e) {
+    console.error('broadcast failed', e);
+  }
+}
+async function broadcastMin() {
+  const v = (await db.ref('broadcast_config/min').once('value')).val();
+  return typeof v === 'number' && v > 0 ? v : 1000;
+}
+
+// ---------- Star bonus (gift coins a host gets in one day, Bangladesh time) ----------
+// star_config = { on, steps: [{ need, bonus }], off: { uid: true } }
+// star_day/<uid>/<day> = gift coins today      star_got/<uid>/<day> = highest star already paid
+const STAR_STEPS = [
+  { need: 100000, bonus: 5000 }, { need: 200000, bonus: 10000 }, { need: 300000, bonus: 20000 },
+  { need: 400000, bonus: 30000 }, { need: 500000, bonus: 40000 }, { need: 600000, bonus: 50000 },
+  { need: 700000, bonus: 60000 },
+];
+async function starCfg() {
+  const c = (await db.ref('star_config').once('value')).val() || {};
+  let steps = Array.isArray(c.steps) ? c.steps.map((x) => ({ need: parseInt(x && x.need, 10) || 0, bonus: parseInt(x && x.bonus, 10) || 0 }))
+    .filter((x) => x.need > 0) : [];
+  if (!steps.length) steps = STAR_STEPS.slice();
+  return { on: c.on === true, steps, off: c.off && typeof c.off === 'object' ? c.off : {} };
+}
+function starLevel(steps, coins) {
+  let lv = 0;
+  steps.forEach((x, i) => { if (coins >= x.need) lv = i + 1; });
+  return lv;
+}
+async function addStarCoins(hostId, price, hostName, roomId) {
+  try {
+    const day = dayKey();
+    const tx = await db.ref('star_day/' + hostId + '/' + day).transaction((c) => (typeof c === 'number' ? c : 0) + price);
+    const coins = tx.snapshot.val() || 0;
+    const cfg = await starCfg();
+    const lv = starLevel(cfg.steps, coins);
+    if (!lv) return;
+    let from = 0;
+    const got = await db.ref('star_got/' + hostId + '/' + day).transaction((c) => {
+      from = typeof c === 'number' ? c : 0;
+      return lv > from ? lv : undefined;
+    });
+    if (!got.committed || lv <= from) return;
+    let bonus = 0;
+    if (cfg.on && !cfg.off[hostId]) {
+      for (let i = from; i < lv; i++) bonus += cfg.steps[i].bonus > 0 ? cfg.steps[i].bonus : 0;
+    }
+    if (bonus > 0) {
+      await db.ref('wallets/' + hostId + '/earned').transaction((c) => (typeof c === 'number' ? c : 0) + bonus);
+      await logI(hostId, 'star', bonus, 'Star Bonus · ' + lv + ' Star');
+      await db.ref('txlog').push({ type: 'star_bonus', to: hostId, amount: bonus, star: lv, ts: admin.database.ServerValue.TIMESTAMP });
+    }
+    await db.ref('star_event/' + hostId).set({ level: lv, bonus, day, ts: admin.database.ServerValue.TIMESTAMP });
+    await pushBroadcast({ kind: 'star', uid: hostId, name: hostName, text: 'Reached ' + lv + ' Star', sub: bonus > 0 ? 'Bonus +' + bonus : 'Today ' + coins, amount: bonus, room: roomId || hostId });
+  } catch (e) {
+    console.error('star failed', e);
+  }
+}
+
 module.exports = async (req, res) => {
   if (req.method !== 'POST') {
     return res.status(405).json({ error: 'POST only' });
@@ -883,6 +962,11 @@ module.exports = async (req, res) => {
         logW(uid, 'gift', -gift.price, gift.label + ' to ' + (body.toName ? cleanName(body.toName) : 'host')),
         logI(hostId, 'gift', gift.price, gift.label + ' from ' + cleanName(body.name)),
       ]);
+      const hostNameNow = (((await db.ref('live_hosts/' + hostId + '/name').once('value')).val()) || (body.toName ? cleanName(body.toName) : 'Host'));
+      await addStarCoins(hostId, gift.price, String(hostNameNow).slice(0, 30), roomId);
+      if (gift.price >= (await broadcastMin())) {
+        await pushBroadcast({ kind: 'gift', uid, name: cleanName(body.name), text: 'Sent ' + gift.label, sub: 'to ' + String(hostNameNow).slice(0, 30), amount: gift.price, room: roomId });
+      }
       const coins = (await db.ref('wallets/' + uid + '/coins').once('value')).val() || 0;
       return res.status(200).json({ ok: true, coins, anim: gift.anim || '' });
     }
@@ -1104,17 +1188,83 @@ module.exports = async (req, res) => {
         db.ref('income_kind/' + m + '/' + uid).once('value'),
         readLog('ilog/' + uid, 60),
       ]);
-      const month = typeof mg.val() === 'number' ? mg.val() : 0;
       const k = kinds.val() || {};
+      const star = typeof k.star === 'number' ? k.star : 0;
+      const month = (typeof mg.val() === 'number' ? mg.val() : 0) + star;
       const gift = typeof k.gift === 'number' ? k.gift : 0;
       const reward = typeof k.reward === 'number' ? k.reward : 0;
       return res.status(200).json({
         ok: true, monthKey: m, month,
         today: typeof td.val() === 'number' ? td.val() : 0,
         total: typeof w.val() === 'number' ? w.val() : 0,
-        parts: { gift, reward, other: Math.max(0, month - gift - reward) },
+        parts: { gift, reward, star, other: Math.max(0, month - gift - reward - star) },
         list,
       });
+    }
+
+    // ----- live screen: Star, today's coins, host rank -----
+    if (body.action === 'star_state') {
+      const h = String(body.hostId || uid).replace(/[.#$\[\]\/]/g, '');
+      const day = dayKey();
+      const [sd, cfg, ev, rk] = await Promise.all([
+        db.ref('star_day/' + h + '/' + day).once('value'),
+        starCfg(),
+        db.ref('star_event/' + h).once('value'),
+        db.ref('rank/charm/' + rankKeys().daily).orderByValue().limitToLast(50).once('value'),
+      ]);
+      const coins = typeof sd.val() === 'number' ? sd.val() : 0;
+      const lv = starLevel(cfg.steps, coins);
+      const next = cfg.steps[lv] || null;
+      const rv = rk.val() || {};
+      const order = Object.keys(rv).sort((x, y) => (rv[y] || 0) - (rv[x] || 0));
+      const pos = order.indexOf(h) + 1;
+      const e = ev.val() || {};
+      return res.status(200).json({
+        ok: true, coins, star: lv, bonusOn: cfg.on && !cfg.off[h],
+        next: next ? next.need : 0, nextBonus: next && cfg.on && !cfg.off[h] ? next.bonus : 0,
+        rank: pos,
+        event: e.day === day ? { level: e.level || 0, bonus: e.bonus || 0, ts: e.ts || 0 } : null,
+      });
+    }
+
+    // ----- Explore page: broadcast + official / popular rooms -----
+    if (body.action === 'explore') {
+      const [bc, lh, st] = await Promise.all([
+        db.ref('broadcast').orderByKey().limitToLast(30).once('value'),
+        db.ref('live_hosts').once('value'),
+        db.ref('staff_titles').once('value'),
+      ]);
+      const bv = bc.val() || {};
+      const broadcast = Object.keys(bv).reverse().map((k) => bv[k]).filter((x) => x && x.text).map((x) => ({
+        kind: String(x.kind || ''), uid: String(x.uid || ''), name: String(x.name || '').slice(0, 30), shortId: String(x.shortId || ''),
+        text: String(x.text || '').slice(0, 40), sub: String(x.sub || '').slice(0, 40), amount: typeof x.amount === 'number' ? x.amount : 0,
+        room: String(x.room || ''), ts: typeof x.ts === 'number' ? x.ts : 0,
+      }));
+      const titles = st.val() || {};
+      const today = dayKey();
+      const official = [];
+      const popular = [];
+      const hosts = lh.val() || {};
+      Object.keys(hosts).forEach((id) => {
+        const hh = hosts[id] || {};
+        if (hh.isLive !== true || typeof hh.channel !== 'string' || !hh.channel.trim()) return;
+        const t = titles[id] && STAFF_TITLES.indexOf(titles[id].title) >= 0 ? titles[id].title : '';
+        const room = {
+          id, name: typeof hh.name === 'string' && hh.name.trim() ? hh.name.trim().slice(0, 30) : 'ATCLIVE Host',
+          channel: hh.channel.trim(), shortId: hh.shortId ? String(hh.shortId) : '', audio: hh.type === 'audio',
+          title: t, liveTitle: typeof hh.title === 'string' ? hh.title.slice(0, 30) : '',
+          score: 0,
+        };
+        if (t) official.push(room); else popular.push(room);
+      });
+      await Promise.all(official.concat(popular).map(async (r) => {
+        const v = (await db.ref('star_day/' + r.id + '/' + today).once('value')).val();
+        r.score = typeof v === 'number' ? v : 0;
+      }));
+      const byScore = (a, b) => b.score - a.score;
+      official.sort(byScore);
+      popular.sort(byScore);
+      return res.status(200).json({ ok: true, broadcast, official, popular });
     }
 
     // ----- my short bio (profile page), user_bio/<uid> -----
@@ -1180,6 +1330,7 @@ module.exports = async (req, res) => {
         isAgency: !!hosting.agencyCode,
         hostAgency: hosting.hostAgency || '',
         honor: store.extra || [],
+        title: store.title || '',
       });
     }
 
@@ -1310,6 +1461,7 @@ module.exports = async (req, res) => {
       await Promise.all([
         db.ref('room_rocket/' + room + '/' + id).set({ fromName, total, count, openAt, endAt }),
         db.ref('rocket_news').set({ id, room, roomName, fromName, total, ts: now }),
+        pushBroadcast({ kind: 'rocket', uid, name: fromName, text: 'Sent a Rocket Box', sub: 'in ' + roomName, amount: total, room }),
       ]);
       if (total >= cfg.notifyMin) {
         try {
