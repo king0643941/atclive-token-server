@@ -190,7 +190,8 @@ async function devCfg() {
     until: num(c.until), autoStop: c.autoStop !== false, ceoLogin: c.ceoLogin !== false,
     appOff: c.appOff === true, msg: typeof c.msg === 'string' && c.msg ? c.msg : STOP_MSG,
     coinLimit: num(c.coinLimit), maxStaff: num(c.maxStaff), features, gameEdit: c.gameEdit === true,
-    ceoSalt: c.ceoSalt || '', ceoHash: c.ceoHash || '', savedUpdate: c.savedUpdate || null,
+    ceoSalt: c.ceoSalt || '', ceoHash: c.ceoHash || '', ceoEmail: typeof c.ceoEmail === 'string' ? c.ceoEmail : '',
+    savedUpdate: c.savedUpdate || null,
   };
 }
 
@@ -324,7 +325,11 @@ async function whoIs(body) {
   if (expired(c) && c.autoStop && !c.appOff) await stopApp(c, 'ATCLIVE is closed for now. Please come back later.');
   const locked = !c.ceoLogin || (expired(c) && c.autoStop);
   let who = null;
-  if (isCeo(body.adminKey, c)) who = { role: 'master', name: c.ceoName || 'CEO', perms: allPerms };
+  const em = String(body.email || '').trim().toLowerCase();
+  if (c.ceoEmail && c.ceoHash && em && em === c.ceoEmail) {
+    if (!isCeo(body.password, c)) return null;
+    who = { role: 'master', name: c.ceoName || 'CEO', perms: allPerms };
+  } else if (!c.ceoEmail && isCeo(body.adminKey, c)) who = { role: 'master', name: c.ceoName || 'CEO', perms: allPerms };
   else {
     const key = emailKey(body.email);
     if (!key || typeof body.password !== 'string' || !body.password) return null;
@@ -460,6 +465,17 @@ async function handle(body, who) {
     const salt = crypto.randomBytes(16).toString('hex');
     await db.ref('dev_config').update({ ceoSalt: salt, ceoHash: hashPass(body.password, salt) });
     return { ok: true };
+  }
+
+  if (a === 'dev_ceo_login') {
+    const email = String(body.email || '').trim().toLowerCase();
+    const key = emailKey(email);
+    if (!key) return { status: 400, error: 'Enter a valid Gmail' };
+    if (typeof body.password !== 'string' || body.password.length < 6) return { status: 400, error: 'Password must be at least 6 characters' };
+    if (await val('staff/' + key)) return { status: 400, error: 'This Gmail is already used by a staff login' };
+    const salt = crypto.randomBytes(16).toString('hex');
+    await db.ref('dev_config').update({ ceoEmail: email, ceoSalt: salt, ceoHash: hashPass(body.password, salt) });
+    return { ok: true, config: publicCfg(await devCfg()) };
   }
 
   if (a === 'dev_log_clear_month') {
@@ -1507,6 +1523,7 @@ const PAGE = `<!DOCTYPE html>
 <title>ATCLIVE Admin</title>
 <style>
 *{box-sizing:border-box;margin:0;padding:0}
+html,body{overflow-x:hidden;max-width:100%}
 body{font-family:-apple-system,Segoe UI,Roboto,Arial,sans-serif;background:#f4f5fb;color:#2b2b3a;font-size:14px}
 button{font:inherit;cursor:pointer;border:none}
 input{font:inherit}
@@ -1537,7 +1554,7 @@ input{font:inherit}
 .tag.p{background:#eeedfe;color:#4a3fb0}.tag.o{background:#fff1dc;color:#9a5b00}.tag.r{background:#fde8e8;color:#c0392b}
 .empty{text-align:center;color:#9a9ab0;padding:24px 0;font-size:13px}
 .side-bg{position:fixed;inset:0;background:rgba(30,30,50,.45);z-index:20;display:none}
-.side{position:fixed;top:0;left:0;bottom:0;width:270px;background:#fff;z-index:21;transform:translateX(-100%);transition:transform .2s;overflow-y:auto;padding:12px}
+.side{position:fixed;top:0;left:0;bottom:0;width:270px;max-width:85vw;background:#fff;z-index:21;transform:translateX(-100%);transition:transform .2s;overflow-y:auto;padding:12px}
 .open .side{transform:none}.open .side-bg{display:block}
 .brand{display:flex;align-items:center;gap:10px;font-size:18px;font-weight:700;padding:8px 6px 16px}
 .logo{width:32px;height:32px;border-radius:9px;background:linear-gradient(135deg,#8f7cf7,#5b4fcf);color:#fff;display:flex;align-items:center;justify-content:center;font-size:12px}
@@ -1675,7 +1692,7 @@ function showLogin() {
   $('app').innerHTML =
     '<div class="login"><div class="card">' +
     '<div class="logo" style="width:44px;height:44px;font-size:15px">AT</div>' +
-    '<h1>ATCLIVE Login</h1><div class="sub">Owner: leave Gmail empty and enter the owner password</div>' +
+    '<h1>ATCLIVE Login</h1><div class="sub">Enter your Gmail and password</div>' +
     '<div class="form"><input id="em" type="email" placeholder="Gmail" autocomplete="username" style="margin-bottom:8px">' +
     '<input id="pw" type="password" placeholder="Password" autocomplete="current-password"></div>' +
     '<button class="btn" style="width:100%;margin-top:14px;padding:11px" onclick="doLogin()">Log in</button>' +

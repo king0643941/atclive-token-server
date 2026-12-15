@@ -158,9 +158,13 @@ function draw() {
 
   h += '<div class="card"><h2>&#128736; Tools</h2>' +
     '<button class="btn l w" onclick="openPanel()">Open full dashboard (all CEO pages + App Update)</button>' +
-    '<button class="btn l w" onclick="ceoPass()">Change CEO password</button>' +
-    '<button class="btn l w" onclick="backup()">Download backup (all data)</button>' +
-    '<div class="sub" style="margin-top:8px">CEO password now: ' + (c.ceoPassCustom ? 'set here by you' : 'the ADMIN_KEY on Vercel') + '</div></div>';
+    '<button class="btn l w" onclick="backup()">Download backup (all data)</button></div>';
+
+  h += '<div class="card"><h2>&#128231; CEO login</h2><div class="sub">The CEO logs in with this Gmail and password. Change them any time.</div>' +
+    '<div class="sub" style="margin:0">Now: ' + (c.ceoEmail ? '<b>' + esc(c.ceoEmail) + '</b>' : 'no Gmail set (old password login)') + '</div>' +
+    '<label class="f">CEO Gmail</label><input class="t" id="c_em" type="email" autocomplete="off" value="' + esc(c.ceoEmail || '') + '" placeholder="ceo@gmail.com">' +
+    '<label class="f">New CEO password (at least 6 characters)</label><input class="t" id="c_pw" type="text" autocomplete="off" placeholder="New password">' +
+    '<button class="btn w" onclick="ceoLogin()">Save CEO login</button></div>';
 
   h += '<div class="card"><h2>&#128221; CEO activity</h2><div class="sub">Every change made by the CEO and staff. They cannot delete this.</div>';
   if (!S.log.length) h += '<div class="sub">Nothing yet</div>';
@@ -196,10 +200,12 @@ function stopAll() {
   if (!confirm('Stop the app for everyone AND lock the CEO dashboard?')) return;
   api('dev_stop_all', { msg: $('d_msg').value }).then(function () { toast('Everything stopped'); load(); }).catch(function (e) { toast(e.message); });
 }
-function ceoPass() {
-  var p = prompt('New CEO password (at least 6 characters)');
-  if (!p) return;
-  api('dev_ceo_pass', { password: p }).then(function () { toast('CEO password changed'); load(); }).catch(function (e) { toast(e.message); });
+function ceoLogin() {
+  var em = $('c_em').value.trim(), p = $('c_pw').value;
+  if (!em) { toast('Enter the CEO Gmail'); return; }
+  if (p.length < 6) { toast('Password must be at least 6 characters'); return; }
+  if (!confirm('Save new CEO login? Gmail: ' + em + ' - Password: ' + p)) return;
+  api('dev_ceo_login', { email: em, password: p }).then(function () { toast('CEO login saved'); load(); }).catch(function (e) { toast(e.message); });
 }
 function openPanel() {
   try { sessionStorage.setItem('atcAuth', JSON.stringify({ devKey: KEY })); } catch (e) {}
