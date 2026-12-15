@@ -20,6 +20,11 @@ function isAdmin(key) {
   return !!k && typeof key === 'string' && key === k;
 }
 
+function isDev(key) {
+  const k = process.env.DEV_KEY;
+  return !!k && typeof key === 'string' && key === k;
+}
+
 async function val(path) {
   return (await db.ref(path).once('value')).val();
 }
@@ -150,6 +155,118 @@ function cleanPlans(list) {
   })).filter((p) => p.target > 0).sort((x, y) => x.target - y.target);
 }
 
+// ---------------- developer controls: rent, locks, limits, features ----------------
+//
+// dev_config = { ceoName, until, autoStop, ceoLogin, appOff, msg, coinLimit, maxStaff,
+//                features: { games, store, rewards, salary, rockets, themes }, gameEdit,
+//                ceoSalt, ceoHash, savedUpdate }
+// dev_usage/<month>/coins = coins the CEO side added this month
+// dev_log = every change made by the CEO side (developer is not logged)
+
+const FEATURES = ['games', 'store', 'rewards', 'salary', 'rockets', 'themes'];
+const FEATURE_OF = {
+  game_config: 'games', game_save: 'games', game_next: 'games', game_give: 'games',
+  store_items: 'store', store_save: 'store', store_delete: 'store', store_give: 'store', store_take: 'store', user_items: 'store',
+  rewards: 'rewards', save_reward: 'rewards', set_reward_block: 'rewards',
+  salary_plans: 'salary', salary_save: 'salary', salary_summary: 'salary', salary_pay: 'salary', day_minutes_save: 'salary',
+  rocket_admin: 'rockets', rocket_save: 'rockets',
+  theme_list: 'themes', theme_save: 'themes', theme_delete: 'themes', theme_use: 'themes',
+};
+const GAME_EDIT = ['game_save', 'game_next', 'game_give'];
+const DEV_ONLY = ['app_update', 'save_update'];
+const READ_ACTIONS = ['login', 'lookup', 'dashboard', 'users', 'live', 'hosts', 'traders', 'agencies', 'agency_hosts', 'tx',
+  'balance', 'live_control', 'pk_config', 'rank_look', 'title_list', 'star_admin', 'vip_admin', 'rocket_admin', 'reports',
+  'devices', 'rewards', 'salary_plans', 'salary_summary', 'game_config', 'app_update', 'app_banners', 'theme_list', 'app_icons',
+  'store_items', 'gift_list', 'user_items', 'staff_list', 'agency_me', 'reseller_me', 'upload_asset'];
+const STOP_MSG = 'ATCLIVE is under maintenance. Please come back later.';
+
+async function devCfg() {
+  const c = (await val('dev_config')) || {};
+  const f = c.features || {};
+  const features = {};
+  FEATURES.forEach((k) => { features[k] = f[k] !== false; });
+  return {
+    ceoName: typeof c.ceoName === 'string' ? c.ceoName : '',
+    until: num(c.until), autoStop: c.autoStop !== false, ceoLogin: c.ceoLogin !== false,
+    appOff: c.appOff === true, msg: typeof c.msg === 'string' && c.msg ? c.msg : STOP_MSG,
+    coinLimit: num(c.coinLimit), maxStaff: num(c.maxStaff), features, gameEdit: c.gameEdit === true,
+    ceoSalt: c.ceoSalt || '', ceoHash: c.ceoHash || '', savedUpdate: c.savedUpdate || null,
+  };
+}
+
+function expired(c) { return c.until > 0 && Date.now() > c.until; }
+
+function publicCfg(c) {
+  const o = Object.assign({}, c);
+  delete o.ceoSalt; delete o.ceoHash; delete o.savedUpdate;
+  o.ceoPassCustom = !!c.ceoHash;
+  return o;
+}
+
+// the app already shows a "must update" box from app_update; a very high version blocks every phone
+async function stopApp(c, msg) {
+  const text = cleanText(msg, 200) || c.msg || STOP_MSG;
+  if (!c.appOff) {
+    const cur = await val('app_update');
+    await db.ref('dev_config/savedUpdate').set(cur || null);
+  }
+  await db.ref('dev_config').update({ appOff: true, msg: text });
+  await db.ref('app_update').set({
+    versionCode: 100000, versionName: 'Maintenance', notes: text, force: true,
+    url: 'https://atclive-token-server.vercel.app/api/legal?p=terms', ts: admin.database.ServerValue.TIMESTAMP,
+  });
+}
+
+async function startApp(c) {
+  if (c.savedUpdate) await db.ref('app_update').set(c.savedUpdate);
+  else await db.ref('app_update').remove();
+  await db.ref('dev_config').update({ appOff: false, savedUpdate: null });
+}
+
+async function coinsUsed() {
+  return num(await val('dev_usage/' + monthKey() + '/coins'));
+}
+
+// coins the CEO side adds count against the monthly limit (0 = no limit)
+async function useCoinLimit(who, amount) {
+  if (who.role === 'developer' || !(amount > 0)) return true;
+  const lim = (who.dev || {}).coinLimit || 0;
+  let ok = true;
+  await db.ref('dev_usage/' + monthKey() + '/coins').transaction((cur) => {
+    const c = typeof cur === 'number' ? cur : 0;
+    if (lim > 0 && c + amount > lim) { ok = false; return; }
+    ok = true;
+    return c + amount;
+  });
+  return ok;
+}
+
+async function staffFull(who) {
+  if (who.role === 'developer') return false;
+  const max = (who.dev || {}).maxStaff || 0;
+  if (!max) return false;
+  return Object.keys((await val('staff')) || {}).length >= max;
+}
+
+function isCeo(key, c) {
+  if (typeof key !== 'string' || !key) return false;
+  if (c.ceoHash && c.ceoSalt) {
+    const h = hashPass(key, c.ceoSalt);
+    return h.length === c.ceoHash.length && crypto.timingSafeEqual(Buffer.from(h), Buffer.from(c.ceoHash));
+  }
+  return isAdmin(key);
+}
+
+async function devLog(who, body) {
+  try {
+    await db.ref('dev_log').push({
+      role: who.role === 'master' ? 'CEO' : who.role, name: String(who.name || '').slice(0, 40), action: String(body.action || '').slice(0, 40),
+      sid: String(body.shortId || '').slice(0, 12), amount: String(body.amount != null ? body.amount : (body.coins != null ? body.coins : '')).slice(0, 15),
+      ts: admin.database.ServerValue.TIMESTAMP,
+    });
+  } catch (e) { console.error('dev log failed', e); }
+}
+
 // ---------------- team logins (agency, reseller, sub admin) ----------------
 //
 // staff/<emailKey> = { role: 'agency'|'reseller'|'subadmin', uid, name, email, phone,
@@ -200,14 +317,26 @@ function cleanPerms(p) {
 }
 
 async function whoIs(body) {
-  if (isAdmin(body.adminKey)) return { role: 'master', name: 'Owner', perms: cleanPerms(Object.fromEntries(PERMS.map((k) => [k, true]))) };
-  const key = emailKey(body.email);
-  if (!key || typeof body.password !== 'string' || !body.password) return null;
-  const st = await val('staff/' + key);
-  if (!st || !st.salt || !st.hash) return null;
-  const h = hashPass(body.password, st.salt);
-  if (h.length !== st.hash.length || !crypto.timingSafeEqual(Buffer.from(h), Buffer.from(st.hash))) return null;
-  return { role: st.role, key, uid: st.uid, name: st.name || '', perms: cleanPerms(st.perms), agencyCode: st.agencyCode || '' };
+  const allPerms = cleanPerms(Object.fromEntries(PERMS.map((k) => [k, true])));
+  const c = await devCfg();
+  if (isDev(body.devKey)) return { role: 'developer', name: 'Developer', perms: allPerms, dev: c };
+  // rent ended: the app and every dashboard except the developer stop by themselves
+  if (expired(c) && c.autoStop && !c.appOff) await stopApp(c, 'ATCLIVE is closed for now. Please come back later.');
+  const locked = !c.ceoLogin || (expired(c) && c.autoStop);
+  let who = null;
+  if (isCeo(body.adminKey, c)) who = { role: 'master', name: c.ceoName || 'CEO', perms: allPerms };
+  else {
+    const key = emailKey(body.email);
+    if (!key || typeof body.password !== 'string' || !body.password) return null;
+    const st = await val('staff/' + key);
+    if (!st || !st.salt || !st.hash) return null;
+    const h = hashPass(body.password, st.salt);
+    if (h.length !== st.hash.length || !crypto.timingSafeEqual(Buffer.from(h), Buffer.from(st.hash))) return null;
+    who = { role: st.role, key, uid: st.uid, name: st.name || '', perms: cleanPerms(st.perms), agencyCode: st.agencyCode || '' };
+  }
+  if (locked) return { locked: true };
+  who.dev = c;
+  return who;
 }
 
 const ICON_KEYS = ["logo", "nav_home", "nav_live", "nav_golive", "nav_message", "nav_me", "top_search", "top_ranking", "menu_agency", "menu_wallet", "menu_transfer", "menu_rewards", "menu_shop", "menu_analytics", "menu_level", "menu_ranking", "menu_invite", "menu_host", "menu_help", "menu_recharge", "menu_history", "menu_cp", "menu_posts", "menu_game", "live_chat", "live_game", "live_join", "live_gift", "live_more", "live_seats", "live_mini", "room_chat", "room_mic", "room_mic_off", "room_people", "room_gift", "room_youtube", "room_more"];
@@ -218,6 +347,13 @@ const MASTER_ONLY = ['add_coins', 'set_coins', 'remove_agency', 'salary_save', '
   'theme_list', 'theme_save', 'theme_delete', 'theme_use', 'rank_look', 'rank_look_save', 'star_admin', 'star_save'];
 
 function allowed(who, action) {
+  if (who.role === 'developer') return true;
+  if (String(action || '').indexOf('dev_') === 0) return false;
+  if (DEV_ONLY.indexOf(action) >= 0) return false;
+  const d = who.dev || { features: {} };
+  if (GAME_EDIT.indexOf(action) >= 0 && !d.gameEdit) return false;
+  const f = FEATURE_OF[action];
+  if (f && d.features[f] === false) return false;
   if (who.role === 'master') return true;
   if (MASTER_ONLY.indexOf(action) >= 0) return false;
   if ((ROLE_ACTIONS[who.role] || []).indexOf(action) >= 0) return true;
@@ -267,7 +403,74 @@ async function handle(body, who) {
   const a = body.action;
 
   if (a === 'login') {
-    return { ok: true, role: who.role, name: who.name, perms: who.perms, agencyCode: who.agencyCode || '' };
+    const d = who.dev || {};
+    return { ok: true, role: who.role, name: who.name, perms: who.perms, agencyCode: who.agencyCode || '',
+      features: d.features || {}, gameEdit: who.role === 'developer' || d.gameEdit === true };
+  }
+
+  // ----- developer only (allowed() blocks dev_ actions for everyone else) -----
+  if (a === 'dev_status') {
+    const c = who.dev;
+    const [used, logSnap, staff, live, users] = await Promise.all([
+      coinsUsed(), db.ref('dev_log').limitToLast(150).once('value'), val('staff'), val('live_hosts'), val('shortIds'),
+    ]);
+    const raw = logSnap.val() || {};
+    const log = Object.keys(raw).map((k) => raw[k]).reverse();
+    return {
+      ok: true, config: publicCfg(c), used, month: monthKey(), log,
+      staff: Object.keys(staff || {}).length, live: Object.keys(live || {}).length, users: Object.keys(users || {}).length,
+      expired: expired(c),
+    };
+  }
+
+  if (a === 'dev_save') {
+    const b = body.config || {};
+    let until = 0;
+    if (typeof b.until === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(b.until)) until = Date.parse(b.until + 'T23:59:59+06:00');
+    else until = parseInt(b.until, 10) || 0;
+    const features = {};
+    FEATURES.forEach((k) => { features[k] = !(b.features && b.features[k] === false); });
+    const lim = Math.max(0, parseInt(b.coinLimit, 10) || 0);
+    const maxStaff = Math.max(0, parseInt(b.maxStaff, 10) || 0);
+    await db.ref('dev_config').update({
+      ceoName: cleanText(b.ceoName, 40), until: until > 0 ? until : 0, autoStop: b.autoStop !== false,
+      ceoLogin: b.ceoLogin !== false, coinLimit: lim, maxStaff, features, gameEdit: b.gameEdit === true,
+    });
+    const c = await devCfg();
+    // rent paid again: turn the app back on if it was stopped only because the date passed
+    if (c.appOff && !expired(c) && body.restart === true) await startApp(c);
+    return { ok: true, config: publicCfg(await devCfg()) };
+  }
+
+  if (a === 'dev_app') {
+    const c = who.dev;
+    if (body.on === false) await stopApp(c, body.msg);
+    else await startApp(c);
+    return { ok: true, config: publicCfg(await devCfg()) };
+  }
+
+  if (a === 'dev_stop_all') {
+    await stopApp(who.dev, body.msg);
+    await db.ref('dev_config/ceoLogin').set(false);
+    return { ok: true, config: publicCfg(await devCfg()) };
+  }
+
+  if (a === 'dev_ceo_pass') {
+    if (typeof body.password !== 'string' || body.password.length < 6) return { status: 400, error: 'Password must be at least 6 characters' };
+    const salt = crypto.randomBytes(16).toString('hex');
+    await db.ref('dev_config').update({ ceoSalt: salt, ceoHash: hashPass(body.password, salt) });
+    return { ok: true };
+  }
+
+  if (a === 'dev_log_clear_month') {
+    await db.ref('dev_usage/' + monthKey()).remove();
+    return { ok: true };
+  }
+
+  if (a === 'dev_backup') {
+    const all = (await db.ref().once('value')).val() || {};
+    delete all.assets;
+    return { ok: true, when: new Date().toISOString(), data: all };
   }
 
   if (a === 'lookup') {
@@ -281,7 +484,7 @@ async function handle(body, who) {
 
   // ----- team logins -----
   if (a === 'staff_list') {
-    if (who.role !== 'master') return { status: 403, error: 'Owner only' };
+    if (who.role !== 'master' && who.role !== 'developer') return { status: 403, error: 'Owner only' };
     const st = (await val('staff')) || {};
     const list = Object.keys(st).map((k) => ({
       key: k, role: st[k].role, name: st[k].name || '', email: st[k].email || '', phone: st[k].phone || '',
@@ -292,7 +495,8 @@ async function handle(body, who) {
   }
 
   if (a === 'create_subadmin') {
-    if (who.role !== 'master') return { status: 403, error: 'Owner only' };
+    if (who.role !== 'master' && who.role !== 'developer') return { status: 403, error: 'Owner only' };
+    if (await staffFull(who)) return { status: 400, error: 'Staff limit reached. Contact the developer.' };
     const uid = await uidFromShortId(body.shortId);
     if (!uid) return { status: 404, error: 'User not found' };
     const r = await saveStaff('subadmin', body, { uid, shortId: String(body.shortId).trim(), perms: cleanPerms(body.perms) });
@@ -300,6 +504,7 @@ async function handle(body, who) {
   }
 
   if (a === 'create_agency_full') {
+    if (await staffFull(who)) return { status: 400, error: 'Staff limit reached. Contact the developer.' };
     const uid = await uidFromShortId(body.shortId);
     if (!uid) return { status: 404, error: 'User not found' };
     const name = cleanText(body.agencyName, 30);
@@ -315,6 +520,7 @@ async function handle(body, who) {
   }
 
   if (a === 'create_reseller_full') {
+    if (await staffFull(who)) return { status: 400, error: 'Staff limit reached. Contact the developer.' };
     const uid = await uidFromShortId(body.shortId);
     if (!uid) return { status: 404, error: 'User not found' };
     if (!cleanText(body.name, 40)) return { status: 400, error: 'Enter the reseller name' };
@@ -325,7 +531,7 @@ async function handle(body, who) {
   }
 
   if (a === 'staff_update') {
-    if (who.role !== 'master') return { status: 403, error: 'Owner only' };
+    if (who.role !== 'master' && who.role !== 'developer') return { status: 403, error: 'Owner only' };
     const key = String(body.key || '');
     const st = /^[^.#$\[\]/]{3,90}$/.test(key) ? await val('staff/' + key) : null;
     if (!st) return { status: 404, error: 'Login not found' };
@@ -341,7 +547,7 @@ async function handle(body, who) {
   }
 
   if (a === 'staff_remove') {
-    if (who.role !== 'master') return { status: 403, error: 'Owner only' };
+    if (who.role !== 'master' && who.role !== 'developer') return { status: 403, error: 'Owner only' };
     const key = String(body.key || '');
     if (!/^[^.#$\[\]/]{3,90}$/.test(key)) return { status: 400, error: 'Bad login' };
     await db.ref('staff/' + key).remove();
@@ -350,7 +556,7 @@ async function handle(body, who) {
 
   // ----- agency dashboard -----
   if (a === 'agency_me') {
-    const code = who.role === 'master' ? String(body.agencyCode || '') : who.agencyCode;
+    const code = (who.role === 'master' || who.role === 'developer') ? String(body.agencyCode || '') : who.agencyCode;
     const ag = code ? await val('agencies/' + code) : null;
     if (!ag) return { status: 404, error: 'Agency not found' };
     const month = monthKey();
@@ -454,6 +660,9 @@ async function handle(body, who) {
         coins, earned, pending,
       },
       topContributors, topHosts,
+      rent: who.role === 'developer' ? null : {
+        until: (who.dev || {}).until || 0, coinLimit: (who.dev || {}).coinLimit || 0, used: await coinsUsed(),
+      },
     };
   }
 
@@ -531,6 +740,7 @@ async function handle(body, who) {
     if (!uid) return { status: 404, error: 'User not found' };
     const amount = parseInt(body.amount, 10);
     if (!amount || Math.abs(amount) > 1000000000) return { status: 400, error: 'Bad amount' };
+    if (!(await useCoinLimit(who, amount))) return { status: 400, error: 'Monthly coin limit reached. Contact the developer.' };
     if (!(await changeCoins(uid, amount))) return { status: 400, error: 'Not enough coins to remove' };
     await db.ref('txlog').push({
       type: amount > 0 ? 'admin_add' : 'admin_remove',
@@ -548,6 +758,8 @@ async function handle(body, who) {
     if (!uid) return { status: 404, error: 'User not found' };
     const target = parseInt(body.coins, 10);
     if (!(target >= 0 && target <= 100000000000)) return { status: 400, error: 'Bad number' };
+    const nowCoins = num(await val('wallets/' + uid + '/coins'));
+    if (!(await useCoinLimit(who, target - nowCoins))) return { status: 400, error: 'Monthly coin limit reached. Contact the developer.' };
     let before = 0;
     await db.ref('wallets/' + uid + '/coins').transaction((cur) => {
       before = typeof cur === 'number' ? cur : 0;
@@ -572,7 +784,7 @@ async function handle(body, who) {
   }
 
   if (a === 'set_reseller') {
-    if (!body.on && who.role !== 'master') return { status: 403, error: 'Only the owner can remove a coin trader' };
+    if (!body.on && who.role !== 'master' && who.role !== 'developer') return { status: 403, error: 'Only the owner can remove a coin trader' };
     const uid = await uidFromShortId(body.shortId);
     if (!uid) return { status: 404, error: 'User not found' };
     if (body.on) await db.ref('resellers/' + uid).set(true);
@@ -627,23 +839,24 @@ async function handle(body, who) {
   if (a === 'title_list') {
     const [t, all] = await Promise.all([val('staff_titles'), loadAll()]);
     const list = Object.keys(t || {}).map((u) => Object.assign({ title: t[u].title || '', country: t[u].country || '' }, person(all, u)));
-    return { ok: true, list, titles: STAFF_TITLES, master: who.role === 'master' };
+    return { ok: true, list, titles: STAFF_TITLES, master: who.role === 'master' || who.role === 'developer' };
   }
   if (a === 'title_save' || a === 'title_remove') {
     const uid = await uidFromShortId(body.shortId);
     if (!uid) return { status: 404, error: 'User not found' };
     const cur = await val('staff_titles/' + uid);
     const top = (x) => x === 'CEO' || x === 'Manager';
-    if (who.role !== 'master' && cur && top(cur.title)) return { status: 403, error: 'Only the owner can change this ID' };
+    const boss = who.role === 'master' || who.role === 'developer';
+    if (!boss && cur && top(cur.title)) return { status: 403, error: 'Only the owner can change this ID' };
     if (a === 'title_remove') {
       await db.ref('staff_titles/' + uid).remove();
       return { ok: true };
     }
     const title = String(body.title || '');
     if (STAFF_TITLES.indexOf(title) < 0) return { status: 400, error: 'Pick a title' };
-    if (who.role !== 'master' && top(title)) return { status: 403, error: 'Only the owner can give CEO or Manager' };
+    if (!boss && top(title)) return { status: 403, error: 'Only the owner can give CEO or Manager' };
     await db.ref('staff_titles/' + uid).set({
-      title, country: cleanText(body.country, 30), by: who.role === 'master' ? 'owner' : String(who.uid || ''),
+      title, country: cleanText(body.country, 30), by: boss ? 'owner' : String(who.uid || ''),
       ts: admin.database.ServerValue.TIMESTAMP,
     });
     return { ok: true };
@@ -1271,10 +1484,12 @@ module.exports = async (req, res) => {
   try {
     const who = await whoIs(body);
     if (!who) return res.status(403).json({ error: 'Wrong login' });
+    if (who.locked) return res.status(403).json({ error: 'Dashboard is locked. Contact the developer.' });
     if (!allowed(who, body.action)) return res.status(403).json({ error: 'Not allowed' });
     const out = await handle(body, who);
     const status = out.status || 200;
     delete out.status;
+    if (status < 300 && who.role !== 'developer' && READ_ACTIONS.indexOf(body.action) < 0) await devLog(who, body);
     return res.status(status).json(out);
   } catch (e) {
     console.error(e);
@@ -1395,10 +1610,12 @@ function buildMenu() {
   if (ME.role === 'agency') { MENU = [{ id: 'myagency', label: 'My Agency', icon: '&#127970;' }, { id: 'logout', label: 'Logout', icon: '&#10162;' }]; return 'myagency'; }
   if (ME.role === 'reseller') { MENU = [{ id: 'mycoins', label: 'My Coins', icon: '&#129689;' }, { id: 'logout', label: 'Logout', icon: '&#10162;' }]; return 'mycoins'; }
   var can = function (perm) { return !perm || (perm === 'master' ? ME.role === 'master' : ME.role === 'master' || !!ME.perms[perm]); };
+  var PAGE_FEATURE = { games: 'games', store: 'store', rewards: 'rewards', plans: 'salary', salary: 'salary', rockets: 'rockets', themes: 'themes' };
+  var featOn = function (page) { var f = PAGE_FEATURE[page]; return ME.dev || !f || (ME.features || {})[f] !== false; };
   MENU = [];
   MENU_ALL.forEach(function (m) {
     if (!m.items) { MENU.push(m); return; }
-    var items = m.items.filter(function (it) { return can(it[2]); });
+    var items = m.items.filter(function (it) { return can(it[2]) && featOn(it[0]) && (it[0] !== 'appupdate' || ME.dev); });
     if (items.length) MENU.push({ id: m.id, label: m.label, items: items });
   });
   return 'dashboard';
@@ -1442,7 +1659,7 @@ function when(ts) {
 function api(action, data) {
   var body = data || {};
   body.action = action;
-  if (AUTH) { if (AUTH.adminKey) body.adminKey = AUTH.adminKey; else { body.email = AUTH.email; body.password = AUTH.password; } }
+  if (AUTH) { if (AUTH.devKey) body.devKey = AUTH.devKey; else if (AUTH.adminKey) body.adminKey = AUTH.adminKey; else { body.email = AUTH.email; body.password = AUTH.password; } }
   return fetch('/api/admin', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
     .then(function (r) {
       return r.json().catch(function () { return {}; }).then(function (j) {
@@ -1473,7 +1690,8 @@ function doLogin() {
 }
 function startSession(save) {
   api('login').then(function (d) {
-    ME = { role: d.role, name: d.name, perms: d.perms || {}, agencyCode: d.agencyCode || '' };
+    ME = { role: d.role === 'developer' ? 'master' : d.role, dev: d.role === 'developer', name: d.name, perms: d.perms || {},
+      agencyCode: d.agencyCode || '', features: d.features || {}, gameEdit: !!d.gameEdit };
     if (save) { try { sessionStorage.setItem('atcAuth', JSON.stringify(AUTH)); } catch (e) {} }
     PAGE_NAME = buildMenu();
     showShell();
@@ -1497,7 +1715,7 @@ function showShell() {
 }
 function menu(open) { $('shell').className = open ? 'open' : ''; }
 function drawMenu() {
-  var roleName = { master: 'Owner', subadmin: 'Sub Admin', agency: 'Agency', reseller: 'Reseller' }[ME.role] || '';
+  var roleName = ME.dev ? 'Developer' : { master: 'CEO', subadmin: 'Sub Admin', agency: 'Agency', reseller: 'Reseller' }[ME.role] || '';
   var h = '<div class="brand"><div class="logo">AT</div><div>ATCLIVE<div style="font-size:11px;font-weight:400;color:#8a8aa0">' + esc(ME.name || '') + ' &middot; ' + roleName + '</div></div></div>';
   MENU.forEach(function (m) {
     if (!m.items) {
@@ -1551,6 +1769,13 @@ function pDashboard() {
         '<div><b>' + fmt(d.stats[s[0]]) + '</b><span>' + s[1] + '</span></div></div>';
     });
     h += '</div></div>';
+    if (d.rent && !ME.dev) {
+      var left = d.rent.until ? Math.ceil((d.rent.until - Date.now()) / 86400000) : null;
+      h += '<div class="card"><h2>&#128273; Your plan</h2><div class="stats">' +
+        (left !== null ? '<div class="stat" style="background:' + (left <= 5 ? '#fde8e8' : '#fff5e8') + '"><div class="ico" style="background:linear-gradient(135deg,#ffb547,#f07b16)">&#128197;</div><div><b>' + Math.max(0, left) + ' days</b><span>Rent ends ' + esc(new Date(d.rent.until).toLocaleDateString('en-GB')) + '</span></div></div>' : '') +
+        (d.rent.coinLimit ? '<div class="stat" style="background:#fffbe6"><div class="ico" style="background:linear-gradient(135deg,#facc15,#d4a00a)">&#129689;</div><div><b>' + fmt(Math.max(0, d.rent.coinLimit - d.rent.used)) + '</b><span>Coins left this month</span></div></div>' : '') +
+        '</div></div>';
+    }
     h += rankCard('&#127941; Top Contributors', d.topContributors, 'users', '#fff1dc', '#9a5b00', function (p) { return '&#128142; ' + fmt(p.spent); }, 'No gifts sent yet');
     h += rankCard('&#127919; Top Hosts', d.topHosts, 'hosts', '#e3f1ff', '#1565c0', function (p) { return '&#129689; ' + fmt(p.earned); }, 'No hosts yet');
     $('main').innerHTML = h;
@@ -2430,6 +2655,10 @@ function pGames() {
     $('main').innerHTML = h;
     GL = (d.list || []).slice();
     glDraw();
+    if (!ME.dev && !ME.gameEdit) {
+      $('main').insertAdjacentHTML('afterbegin', '<div class="card" style="background:#fff5e8"><b>View only.</b> <span class="sub">Only the developer can change games.</span></div>');
+      Array.prototype.forEach.call(document.querySelectorAll('#main button, #main input, #main select'), function (el) { el.disabled = true; });
+    }
   });
 }
 var GL = [], GLUP = -1;
