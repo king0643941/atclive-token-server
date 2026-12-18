@@ -714,6 +714,22 @@ async function pushBroadcast(item) {
     console.error('broadcast failed', e);
   }
 }
+// ---------- gift banner (every gift flies over every screen of the app) ----------
+// gift_banner/<push> = { name, sid, to, toSid, gift, emoji, icon, price, room, channel, audio, ts }
+async function pushGiftBanner(item) {
+  try {
+    await db.ref('gift_banner').push(Object.assign({}, item, { ts: admin.database.ServerValue.TIMESTAMP }));
+    // keep the list small: now and then remove banners older than 10 minutes
+    if (Math.random() < 0.1) {
+      const old = await db.ref('gift_banner').orderByChild('ts').endAt(Date.now() - 10 * 60000).limitToFirst(200).once('value');
+      const up = {};
+      old.forEach((c) => { up[c.key] = null; });
+      if (Object.keys(up).length) await db.ref('gift_banner').update(up);
+    }
+  } catch (e) {
+    console.error('gift banner failed', e);
+  }
+}
 async function broadcastMin() {
   const v = (await db.ref('broadcast_config/min').once('value')).val();
   return typeof v === 'number' && v > 0 ? v : 1000;
@@ -913,10 +929,10 @@ module.exports = async (req, res) => {
       let gift = null;
       if (typeof body.giftId === 'string' && body.giftId) {
         const g = (await giftList()).find((x) => x.id === body.giftId && x.on !== false);
-        if (g) gift = { label: giftLabel(g), price: giftNum(g.price), icon: g.icon || '', anim: g.anim || '' };
+        if (g) gift = { label: giftLabel(g), price: giftNum(g.price), icon: g.icon || '', anim: g.anim || '', emoji: g.emoji || '', gname: g.name };
       } else {
         const g = GIFTS[parseInt(body.giftIndex, 10)];
-        if (g) gift = { label: g.label, price: g.price, icon: '', anim: '' };
+        if (g) gift = { label: g.label, price: g.price, icon: '', anim: '', emoji: g.label.split(' ')[0], gname: g.label.split(' ').slice(1).join(' ') };
       }
       const hostId = typeof body.hostId === 'string' ? body.hostId : '';
       if (!gift) return res.status(400).json({ error: 'bad gift' });
@@ -963,6 +979,18 @@ module.exports = async (req, res) => {
         logI(hostId, 'gift', gift.price, gift.label + ' from ' + cleanName(body.name)),
       ]);
       const hostNameNow = (((await db.ref('live_hosts/' + hostId + '/name').once('value')).val()) || (body.toName ? cleanName(body.toName) : 'Host'));
+      // gift banner for everyone: who sent what to whom (names + IDs) and where to watch
+      const roomInfo = live.val() || {};
+      const [fromSid, toSid] = await Promise.all([
+        db.ref('wallets/' + uid + '/shortId').once('value'),
+        db.ref('wallets/' + hostId + '/shortId').once('value'),
+      ]);
+      await pushGiftBanner({
+        name: cleanName(body.name), sid: String(fromSid.val() || ''),
+        to: String(hostNameNow).slice(0, 30), toSid: String(toSid.val() || ''),
+        gift: String(gift.gname || gift.label).slice(0, 30), emoji: gift.emoji || '', icon: gift.icon || '', price: gift.price, room: roomId,
+        channel: typeof roomInfo.channel === 'string' ? roomInfo.channel : '', audio: roomInfo.type === 'audio',
+      });
       await addStarCoins(hostId, gift.price, String(hostNameNow).slice(0, 30), roomId);
       if (gift.price >= (await broadcastMin())) {
         await pushBroadcast({ kind: 'gift', uid, name: cleanName(body.name), text: 'Sent ' + gift.label, sub: 'to ' + String(hostNameNow).slice(0, 30), amount: gift.price, room: roomId });
